@@ -13,6 +13,7 @@ interface EntryRow {
   description: string;
   posted_at: Date;
   reversal_of_entry_id: string | null;
+  reference: { type: string; id: string } | null;
   lines: Array<{ account_id: string; side: 'DEBIT' | 'CREDIT'; amount_minor: string; currency: string; memo: string | null }>;
 }
 
@@ -66,15 +67,16 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     return this.fromStored(record.response_body);
   }
 
-  async createWallet(input: { walletId: string; tenantId: string; name: string }): Promise<{ walletId: string; tenantId: string; ledgerAccountId: string }> {
+  async createWallet(input: { tenantId: string; name: string; ownerUserId: string }): Promise<{ walletId: string; tenantId: string; ledgerAccountId: string }> {
     const client = await this.pool.connect();
-    const accountId = `wallet-account:${input.walletId}`;
+    const accountId = randomUUID();
     try {
       await client.query('BEGIN');
       await client.query(`INSERT INTO ledger_accounts (account_id, name, type, tenant_id) VALUES ($1, $2, 'ASSET', $3)`, [accountId, input.name, input.tenantId]);
-      await client.query(`INSERT INTO wallets (wallet_id, tenant_id, ledger_account_id) VALUES ($1, $2, $3)`, [input.walletId, input.tenantId, accountId]);
+      const result = await client.query<{ wallet_id: string }>(`INSERT INTO wallets (tenant_id, ledger_account_id) VALUES ($1, $2) RETURNING wallet_id`, [input.tenantId, accountId]);
+      await client.query('INSERT INTO wallet_owners (wallet_id, tenant_id, user_id) VALUES ($1, $2, $3)', [result.rows[0]!.wallet_id, input.tenantId, input.ownerUserId]);
       await client.query('COMMIT');
-      return { walletId: input.walletId, tenantId: input.tenantId, ledgerAccountId: accountId };
+      return { walletId: result.rows[0]!.wallet_id, tenantId: input.tenantId, ledgerAccountId: accountId };
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       if (isUniqueViolation(error)) throw new DomainConflictError('Wallet already exists', 'WALLET_ALREADY_EXISTS');
@@ -85,6 +87,19 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
   async findWallet(walletId: string, tenantId: string): Promise<{ walletId: string; ledgerAccountId: string } | null> {
     const result = await this.pool.query<{ wallet_id: string; ledger_account_id: string }>(
       'SELECT wallet_id, ledger_account_id FROM wallets WHERE wallet_id = $1 AND tenant_id = $2', [walletId, tenantId]);
+    return result.rows[0] ? { walletId: result.rows[0].wallet_id, ledgerAccountId: result.rows[0].ledger_account_id } : null;
+  }
+
+  async findWalletForBalance(walletId: string, tenantId: string, userId: string, tenantWideAccess: boolean): Promise<{ walletId: string; ledgerAccountId: string } | null> {
+    const result = await this.pool.query<{ wallet_id: string; ledger_account_id: string }>(
+      `SELECT wallet.wallet_id, wallet.ledger_account_id
+         FROM wallets wallet
+        WHERE wallet.wallet_id = $1 AND wallet.tenant_id = $2
+          AND ($4::boolean OR EXISTS (
+            SELECT 1 FROM wallet_owners owner
+             WHERE owner.wallet_id = wallet.wallet_id AND owner.tenant_id = wallet.tenant_id AND owner.user_id = $3
+          ))`,
+      [walletId, tenantId, userId, tenantWideAccess]);
     return result.rows[0] ? { walletId: result.rows[0].wallet_id, ledgerAccountId: result.rows[0].ledger_account_id } : null;
   }
 
@@ -215,7 +230,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     const accountIds = [...new Set(entry.lines.map((line) => line.accountId))].sort();
     const accounts = await client.query<{ account_id: string; type: string }>(
       `SELECT account_id, type FROM ledger_accounts
-        WHERE account_id = ANY($1::text[]) ${tenantId ? "AND (tenant_id = $2 OR (tenant_id IS NULL AND account_id = 'platform:order-clearing'))" : ''}
+        WHERE account_id = ANY($1::uuid[]) ${tenantId ? "AND (tenant_id = $2 OR (tenant_id IS NULL AND account_id = '00000000-0000-4000-8000-000000000001'::uuid))" : ''}
         ORDER BY account_id FOR UPDATE`,
       tenantId ? [accountIds, tenantId] : [accountIds],
     );
@@ -224,9 +239,10 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     }
     await this.ensureWalletBalancesNonNegative(client, entry, new Map(accounts.rows.map((account) => [account.account_id, account.type])));
     await client.query(
-      `INSERT INTO journal_entries (entry_id, description, posted_at, reversal_of_entry_id, tenant_id)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [entry.id, entry.description, entry.postedAt, reversalOfEntryId ?? entry.reversalOfEntryId ?? null, tenantId ?? null],
+      `INSERT INTO journal_entries (entry_id, description, posted_at, reversal_of_entry_id, tenant_id, reference)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+      [entry.id, entry.description, entry.postedAt, reversalOfEntryId ?? entry.reversalOfEntryId ?? null, tenantId ?? null,
+        entry.reference ? JSON.stringify(entry.reference) : null],
     );
     for (const [index, line] of entry.lines.entries()) {
       await client.query(
@@ -248,7 +264,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     }
     const walletIds = [...new Set([...deltas.values()].map((delta) => delta.accountId))];
     const walletRows = await client.query<{ ledger_account_id: string }>(
-      'SELECT ledger_account_id FROM wallets WHERE ledger_account_id = ANY($1::text[])', [walletIds],
+      'SELECT ledger_account_id FROM wallets WHERE ledger_account_id = ANY($1::uuid[])', [walletIds],
     );
     const walletAccounts = new Set(walletRows.rows.map((row) => row.ledger_account_id));
     if (!walletAccounts.size) return;
@@ -303,6 +319,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
       description: row.description,
       postedAt: row.posted_at,
       reversalOfEntryId: row.reversal_of_entry_id ?? undefined,
+      reference: row.reference ?? undefined,
       lines: row.lines.map((line) => ({
         accountId: line.account_id,
         side: line.side,
@@ -318,6 +335,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
       description: entry.description,
       postedAt: entry.postedAt.toISOString(),
       reversalOfEntryId: entry.reversalOfEntryId,
+      reference: entry.reference,
       lines: entry.lines.map((line) => ({
         accountId: line.accountId,
         side: line.side,
@@ -329,7 +347,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
 
   private fromStored(value: unknown): JournalEntry {
     const stored = value as {
-      id: string; description: string; postedAt: string; reversalOfEntryId?: string;
+      id: string; description: string; postedAt: string; reversalOfEntryId?: string; reference?: { type: string; id: string };
       lines: Array<{ accountId: string; side: JournalLine['side']; amount: { minorUnits: string; currency: string }; memo?: string }>;
     };
     return JournalEntry.create({
@@ -337,12 +355,13 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
       description: stored.description,
       postedAt: new Date(stored.postedAt),
       reversalOfEntryId: stored.reversalOfEntryId,
+      reference: stored.reference,
       lines: stored.lines.map((line) => ({ ...line, amount: Money.fromMinorUnits(BigInt(line.amount.minorUnits), line.amount.currency) })),
     });
   }
 }
 
-const ENTRY_SELECT = `SELECT entry.entry_id, entry.description, entry.posted_at, entry.reversal_of_entry_id,
+const ENTRY_SELECT = `SELECT entry.entry_id, entry.description, entry.posted_at, entry.reversal_of_entry_id, entry.reference,
        COALESCE((SELECT json_agg(json_build_object(
          'account_id', line.account_id, 'side', line.side,
          'amount_minor', line.amount_minor_units::text, 'currency', line.currency, 'memo', line.memo

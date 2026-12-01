@@ -157,10 +157,10 @@ curl -i -X POST "$BASE_URL/ledger/wallets" \
   -H "Authorization: Bearer $TOKEN" \
   -H "X-Tenant-Id: $TENANT_ID" \
   -H 'Content-Type: application/json' \
-  -d '{"walletId":"wallet-1001","name":"Operating wallet"}'
+  -d '{"name":"Operating wallet"}'
 ```
 
-To read a balance, use the wallet route. The ledger account ID is never needed by the client:
+The user who creates the wallet is its owner. To read a balance, that owner can use the wallet route. The ledger account ID is never needed by the client; finance managers and tenant admins can also read tenant wallets for support:
 
 ```sh
 curl -i "$BASE_URL/ledger/wallets/wallet-1001/balance" \
@@ -168,29 +168,13 @@ curl -i "$BASE_URL/ledger/wallets/wallet-1001/balance" \
   -H "X-Tenant-Id: $TENANT_ID"
 ```
 
-Direct ledger entry and account balance routes also require tenant authentication. A posting can reference only accounts owned by that tenant and the designated platform clearing account.
+Wallet clients use `walletId`; they do not need internal ledger account IDs. Direct journal posting and internal account balance lookup are restricted to finance managers, tenant admins, and super admins for the selected tenant. See the [finance role guide](wallet/finance.md) for role assignment and curl examples for both balance routes. A tenant-scoped posting can reference only accounts owned by that tenant and the designated platform clearing account.
 
-## 6. Fund the wallet, then check its balance
+## 6. Confirm funding before creating the order
 
-A new wallet starts with a zero balance. For this local walkthrough, post a balanced funding entry that debits the wallet and credits the platform clearing account. Use a unique journal entry ID and idempotency key. In production, the counterpart must represent a real funding/settlement source; this example does not move external money.
+A new wallet starts with a zero balance. This API does not provide a manual wallet funding route. Do not use direct journal posting to simulate a deposit: a clearing account is an accounting counterpart, not evidence that funds arrived. Production funding must be initiated only from a confirmed bank or payment-provider event, and the integration must retain the provider transaction reference and settlement status before it posts the wallet credit. Direct `POST /ledger/entries` is reserved for finance managers, tenant admins, and super admins; see the [finance curl guide](wallet/finance.md).
 
-```sh
-curl -i -X POST "$BASE_URL/ledger/entries" \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "X-Tenant-Id: $TENANT_ID" \
-  -H 'Content-Type: application/json' \
-  -H 'Idempotency-Key: wallet-funding-wallet-1001-001' \
-  -d '{
-    "id":"fund-wallet-1001-001",
-    "description":"Demo wallet funding",
-    "lines":[
-      {"accountId":"wallet-account:wallet-1001","side":"DEBIT","amount":{"minorUnits":"10000","currency":"USD"}},
-      {"accountId":"platform:order-clearing","side":"CREDIT","amount":{"minorUnits":"10000","currency":"USD"}}
-    ]
-  }'
-```
-
-Now check the wallet balance before creating the order:
+After a confirmed funding event has been processed by the configured integration, check the wallet balance:
 
 ```sh
 curl -i "$BASE_URL/ledger/wallets/wallet-1001/balance" \
@@ -198,7 +182,7 @@ curl -i "$BASE_URL/ledger/wallets/wallet-1001/balance" \
   -H "X-Tenant-Id: $TENANT_ID"
 ```
 
-The response should show `balanceMinorUnits: "10000"` for USD. Keep the currency consistent with the order payment. A wallet payment reduces this balance; the ledger rejects spending beyond the available balance. If funding was skipped or the balance is too low, the asynchronous order can fail during payment settlement after inventory reservation, and the saga releases the reservation.
+Only proceed when the balance reflects confirmed funds. Keep the currency consistent with the order payment. A wallet payment reduces this balance; the ledger rejects spending beyond the available balance inside the posting transaction. If funding has not settled or the balance is too low, the asynchronous order can fail during payment settlement after inventory reservation, and the saga releases the reservation.
 
 ## 7. Create the order
 
@@ -216,7 +200,7 @@ curl -i -X POST "$BASE_URL/orders" \
     "payment":{
       "id":"payment-tenant-1-001",
       "description":"Payment for order",
-      "walletId":"wallet-1001",
+      "walletId":"<wallet UUID returned by wallet creation>",
       "amount":{"minorUnits":"1000","currency":"USD"}
     }
   }'

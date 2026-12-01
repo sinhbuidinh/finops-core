@@ -22,12 +22,16 @@ export class LedgerService {
     return this.postEntry.execute(input, this.idempotency('ledger:post', key, { tenantId, input }), tenantId);
   }
 
-  async createWallet(tenantId: string, walletId: string, name: string) {
-    await this.entries.createWallet({ tenantId, walletId, name });
-    return { walletId, tenantId };
+  async createWallet(tenantId: string, name: string, ownerUserId: string) {
+    const wallet = await this.entries.createWallet({ tenantId, name, ownerUserId });
+    return { walletId: wallet.walletId, tenantId };
   }
 
   findWallet(walletId: string, tenantId: string) { return this.entries.findWallet(walletId, tenantId); }
+
+  findWalletForBalance(walletId: string, tenantId: string, userId: string, tenantWideAccess: boolean) {
+    return this.entries.findWalletForBalance(walletId, tenantId, userId, tenantWideAccess);
+  }
 
   async postWalletPayment(input: { tenantId: string; walletId: string; entryId: string; description: string; postedAt?: string; amount: { minorUnits: string; currency: string } }, key: string) {
     const wallet = await this.entries.findWallet(input.walletId, input.tenantId);
@@ -36,7 +40,7 @@ export class LedgerService {
       id: input.entryId, description: input.description,
       postedAt: input.postedAt ? new Date(input.postedAt) : undefined,
       lines: [
-        { accountId: 'platform:order-clearing', side: 'DEBIT', amount: Money.fromMinorUnits(BigInt(input.amount.minorUnits), input.amount.currency) },
+        { accountId: '00000000-0000-4000-8000-000000000001', side: 'DEBIT', amount: Money.fromMinorUnits(BigInt(input.amount.minorUnits), input.amount.currency) },
         { accountId: wallet.ledgerAccountId, side: 'CREDIT', amount: Money.fromMinorUnits(BigInt(input.amount.minorUnits), input.amount.currency) },
       ],
     });

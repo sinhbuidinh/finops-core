@@ -21,6 +21,13 @@ export interface JournalEntryInput {
   readonly lines: readonly JournalLine[];
   readonly postedAt?: Date;
   readonly reversalOfEntryId?: string;
+  readonly reference?: JournalReference;
+}
+
+/** Stable business/source identifier for reconciliation; descriptions remain human-readable. */
+export interface JournalReference {
+  readonly type: string;
+  readonly id: string;
 }
 
 /** Immutable, posted double-entry journal record. Corrections are new entries. */
@@ -38,6 +45,7 @@ export class JournalEntry {
     lines: readonly JournalLine[],
     postedAt: Date,
     readonly reversalOfEntryId?: string,
+    readonly reference?: JournalReference,
   ) {
     this.lines = Object.freeze(lines.map((line) => Object.freeze({ ...line })));
     this.postingDate = new Date(postedAt);
@@ -74,9 +82,13 @@ export class JournalEntry {
     if (input.reversalOfEntryId === input.id) {
       throw new DomainConflictError('A journal entry cannot reverse itself', 'INVALID_JOURNAL_REVERSAL');
     }
+    if (input.reference && (!input.reference.type.trim() || !input.reference.id.trim())) {
+      throw new DomainValidationError('Journal reference type and id are required', 'INVALID_JOURNAL_REFERENCE');
+    }
     const postedAt = input.postedAt ?? new Date();
     if (Number.isNaN(postedAt.getTime())) throw new DomainValidationError('Invalid posting date', 'INVALID_JOURNAL_ENTRY');
-    return new JournalEntry(input.id.trim(), input.description.trim(), input.lines, postedAt, input.reversalOfEntryId);
+    return new JournalEntry(input.id.trim(), input.description.trim(), input.lines, postedAt, input.reversalOfEntryId,
+      input.reference ? Object.freeze({ type: input.reference.type.trim(), id: input.reference.id.trim() }) : undefined);
   }
 
   static reversalOf(id: string, original: JournalEntry, postedAt = new Date()): JournalEntry {
@@ -85,6 +97,7 @@ export class JournalEntry {
       description: `Reversal of ${original.id}`,
       postedAt,
       reversalOfEntryId: original.id,
+      reference: original.reference,
       lines: original.lines.map((line) => ({
         ...line,
         side: line.side === JOURNAL_SIDES.DEBIT ? JOURNAL_SIDES.CREDIT : JOURNAL_SIDES.DEBIT,
@@ -98,6 +111,7 @@ export class JournalEntry {
       description: this.description,
       postedAt: this.postedAt.toISOString(),
       reversalOfEntryId: this.reversalOfEntryId ?? null,
+      ...(this.reference && { reference: this.reference }),
       lines: this.lines.map((line) => ({
         accountId: line.accountId,
         side: line.side,

@@ -17,10 +17,11 @@ function makeEntry() {
 
 describe('PostgresLedgerEntryRepository', () => {
   it('creates wallets transactionally and maps duplicate wallet errors', async () => {
-    const client = { query: vi.fn().mockResolvedValue({ rows: [] }), release: vi.fn() };
+    const client = { query: vi.fn().mockImplementation(async (sql: string) => sql.includes('INSERT INTO wallets') ? { rows: [{ wallet_id: '11111111-1111-4111-8111-111111111111' }] } : { rows: [] }), release: vi.fn() };
     const repository = new PostgresLedgerEntryRepository({ connect: vi.fn().mockResolvedValue(client) } as unknown as Pool);
-    await expect(repository.createWallet({ walletId: 'wallet-1', tenantId: 'tenant-1', name: 'Main' }))
-      .resolves.toMatchObject({ walletId: 'wallet-1', ledgerAccountId: 'wallet-account:wallet-1' });
+    await expect(repository.createWallet({ tenantId: 'tenant-1', name: 'Main', ownerUserId: 'user-1' }))
+      .resolves.toMatchObject({ walletId: '11111111-1111-4111-8111-111111111111', tenantId: 'tenant-1' });
+    expect(client.query).toHaveBeenCalledWith('INSERT INTO wallet_owners (wallet_id, tenant_id, user_id) VALUES ($1, $2, $3)', ['11111111-1111-4111-8111-111111111111', 'tenant-1', 'user-1']);
     expect(client.query.mock.calls.at(-1)?.[0]).toBe('COMMIT');
 
     const duplicate = Object.assign(new Error('duplicate'), { code: '23505' });
@@ -30,7 +31,7 @@ describe('PostgresLedgerEntryRepository', () => {
       return { rows: [] };
     }), release: vi.fn() };
     const duplicateRepository = new PostgresLedgerEntryRepository({ connect: vi.fn().mockResolvedValue(duplicateClient) } as unknown as Pool);
-    await expect(duplicateRepository.createWallet({ walletId: 'wallet-1', tenantId: 'tenant-1', name: 'Main' }))
+    await expect(duplicateRepository.createWallet({ tenantId: 'tenant-1', name: 'Main', ownerUserId: 'user-1' }))
       .rejects.toMatchObject({ code: 'WALLET_ALREADY_EXISTS' });
     expect(duplicateClient.query.mock.calls.at(-1)?.[0]).toBe('ROLLBACK');
 
@@ -40,7 +41,7 @@ describe('PostgresLedgerEntryRepository', () => {
       return { rows: [] };
     }), release: vi.fn() };
     const failedRepository = new PostgresLedgerEntryRepository({ connect: vi.fn().mockResolvedValue(failedClient) } as unknown as Pool);
-    await expect(failedRepository.createWallet({ walletId: 'wallet-1', tenantId: 'tenant-1', name: 'Main' })).rejects.toBe(failure);
+    await expect(failedRepository.createWallet({ tenantId: 'tenant-1', name: 'Main', ownerUserId: 'user-1' })).rejects.toBe(failure);
   });
 
   it('persists an entry and all its lines in one transaction', async () => {

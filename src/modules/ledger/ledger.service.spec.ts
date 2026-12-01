@@ -19,6 +19,7 @@ describe('LedgerService', () => {
     const entries = {
       createWallet: vi.fn().mockResolvedValue({ walletId: 'wallet-1', tenantId: 'tenant-1', ledgerAccountId: 'wallet-account:wallet-1' }),
       findWallet: vi.fn().mockResolvedValue({ walletId: 'wallet-1', ledgerAccountId: 'wallet-account:wallet-1' }),
+      findWalletForBalance: vi.fn().mockResolvedValue({ walletId: 'wallet-1', ledgerAccountId: 'wallet-account:wallet-1' }),
       getBalance: vi.fn().mockResolvedValue([]),
       getHistory: vi.fn().mockResolvedValue(history),
     };
@@ -73,8 +74,8 @@ describe('LedgerService', () => {
 
   it('creates wallets and posts wallet payments with an idempotency fingerprint', async () => {
     const { service, post, entries } = setup();
-    await expect(service.createWallet('tenant-1', 'wallet-1', 'Main')).resolves.toEqual({ walletId: 'wallet-1', tenantId: 'tenant-1' });
-    expect(entries.createWallet).toHaveBeenCalledWith({ tenantId: 'tenant-1', walletId: 'wallet-1', name: 'Main' });
+    await expect(service.createWallet('tenant-1', 'Main', 'user-1')).resolves.toEqual({ walletId: 'wallet-1', tenantId: 'tenant-1' });
+    expect(entries.createWallet).toHaveBeenCalledWith({ tenantId: 'tenant-1', name: 'Main', ownerUserId: 'user-1' });
     await expect(service.findWallet('wallet-1', 'tenant-1')).resolves.toEqual({ walletId: 'wallet-1', ledgerAccountId: 'wallet-account:wallet-1' });
 
     await service.postWalletPayment({
