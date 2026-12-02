@@ -168,7 +168,7 @@ curl -i "$BASE_URL/ledger/wallets/wallet-1001/balance" \
   -H "X-Tenant-Id: $TENANT_ID"
 ```
 
-Wallet clients use `walletId`; they do not need internal ledger account IDs. Direct journal posting and internal account balance lookup are restricted to finance managers, tenant admins, and super admins for the selected tenant. See the [finance role guide](wallet/finance.md) for role assignment and curl examples for both balance routes. A tenant-scoped posting can reference only accounts owned by that tenant and the designated platform clearing account.
+Wallet clients use `walletId`; they do not need internal ledger account IDs. Direct journal posting and internal account balance lookup are restricted to finance managers, tenant admins, and super admins for the selected tenant. See the [finance role guide](wallet/finance.md) for role assignment and curl examples for both balance routes. A tenant-scoped posting can reference accounts owned by that tenant and the explicitly platform-scoped `ORDER_CLEARING` system account.
 
 ## 6. Confirm funding before creating the order
 

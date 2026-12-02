@@ -29,6 +29,13 @@ describe('JournalEntry', () => {
     expect(entry.postedAt.getUTCFullYear()).toBe(2026);
   });
 
+  it('trims and preserves a structured business reference', () => {
+    const entry = JournalEntry.create(input({ reference: { type: ' order ', id: ' order-1 ' } }));
+    expect(entry.reference).toEqual({ type: 'order', id: 'order-1' });
+    expect(entry.toJSON()).toMatchObject({ reference: { type: 'order', id: 'order-1' } });
+    expect(() => JournalEntry.create(input({ reference: { type: ' ', id: 'order-1' } }))).toThrow('Journal reference type and id are required');
+  });
+
   it('rejects unbalanced, short, non-positive, mixed-currency, invalid-side, and incomplete entries', () => {
     expect(() => JournalEntry.create(input({ lines: [
       { accountId: 'cash', side: JOURNAL_SIDES.DEBIT, amount: money(125n) },

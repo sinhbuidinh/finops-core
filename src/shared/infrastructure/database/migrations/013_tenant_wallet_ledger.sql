@@ -32,5 +32,8 @@ CREATE TRIGGER wallet_account_tenant_check BEFORE INSERT OR UPDATE ON wallets
   FOR EACH ROW EXECUTE FUNCTION ensure_wallet_account_tenant();
 
 INSERT INTO ledger_accounts (account_id, name, type, tenant_id)
-VALUES ('platform:order-clearing', 'Platform order clearing', 'ASSET', NULL)
-ON CONFLICT (account_id) DO NOTHING;
+SELECT gen_random_uuid()::text, 'Platform order clearing', 'ASSET', NULL
+ WHERE NOT EXISTS (
+   SELECT 1 FROM ledger_accounts
+    WHERE tenant_id IS NULL AND name = 'Platform order clearing'
+ );

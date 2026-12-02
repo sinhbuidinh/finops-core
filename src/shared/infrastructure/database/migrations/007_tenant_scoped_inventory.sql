@@ -12,8 +12,27 @@ ALTER TABLE stock_reservations ALTER COLUMN tenant_id SET NOT NULL;
 
 ALTER TABLE stock_reservations DROP CONSTRAINT IF EXISTS stock_reservations_item_id_fkey;
 ALTER TABLE stock_reservations DROP CONSTRAINT IF EXISTS stock_reservations_tenant_item_fkey;
-ALTER TABLE inventory_items DROP CONSTRAINT IF EXISTS inventory_items_pkey;
-ALTER TABLE inventory_items ADD CONSTRAINT inventory_items_pkey PRIMARY KEY (tenant_id, item_id);
+
+DO $$
+DECLARE
+  primary_key_columns TEXT[];
+BEGIN
+  SELECT array_agg(attribute.attname::TEXT ORDER BY key_column.ordinality)
+    INTO primary_key_columns
+    FROM pg_constraint constraint_row
+    CROSS JOIN LATERAL unnest(constraint_row.conkey) WITH ORDINALITY AS key_column(attnum, ordinality)
+    JOIN pg_attribute attribute
+      ON attribute.attrelid = constraint_row.conrelid AND attribute.attnum = key_column.attnum
+   WHERE constraint_row.conrelid = 'inventory_items'::regclass
+     AND constraint_row.contype = 'p';
+
+  IF primary_key_columns IS DISTINCT FROM ARRAY['tenant_id', 'item_id']::TEXT[] THEN
+    ALTER TABLE inventory_items DROP CONSTRAINT IF EXISTS inventory_items_pkey;
+    ALTER TABLE inventory_items ADD CONSTRAINT inventory_items_pkey PRIMARY KEY (tenant_id, item_id);
+  END IF;
+END;
+$$ LANGUAGE plpgsql;
+
 ALTER TABLE stock_reservations ADD CONSTRAINT stock_reservations_tenant_item_fkey
   FOREIGN KEY (tenant_id, item_id) REFERENCES inventory_items(tenant_id, item_id) ON DELETE RESTRICT;
 

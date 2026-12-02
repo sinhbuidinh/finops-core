@@ -6,7 +6,8 @@ import { POSTGRES_POOL } from '../../../shared/infrastructure/database/database.
 import type { Pool, PoolClient } from 'pg';
 import { JournalEntry } from '../domain/journal-entry.js';
 import type { JournalLine } from '../domain/journal-entry.js';
-import type { LedgerEntryRepositoryPort, LedgerIdempotencyContext } from '../application/ledger-entry-repository.port.js';
+import { PLATFORM_ACCOUNT_KEYS, type PlatformAccountKey } from '../domain/ledger-account.js';
+import type { LedgerEntryRepositoryPort, LedgerIdempotencyContext, WalletPaymentAuthorization } from '../application/ledger-entry-repository.port.js';
 
 interface EntryRow {
   entry_id: string;
@@ -30,8 +31,8 @@ export interface LedgerAccountBalance {
 export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort {
   constructor(@Inject(POSTGRES_POOL) private readonly pool: Pool) {}
 
-  save(entry: JournalEntry, idempotency?: LedgerIdempotencyContext, tenantId?: string): Promise<JournalEntry> {
-    return this.persist(entry, undefined, idempotency, tenantId);
+  save(entry: JournalEntry, idempotency?: LedgerIdempotencyContext, tenantId?: string, walletPayment?: WalletPaymentAuthorization): Promise<JournalEntry> {
+    return this.persist(entry, undefined, idempotency, tenantId, walletPayment);
   }
 
   saveReversal(originalEntryId: string, reversal: JournalEntry, idempotency?: LedgerIdempotencyContext, tenantId?: string): Promise<JournalEntry> {
@@ -72,7 +73,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     const accountId = randomUUID();
     try {
       await client.query('BEGIN');
-      await client.query(`INSERT INTO ledger_accounts (account_id, name, type, tenant_id) VALUES ($1, $2, 'ASSET', $3)`, [accountId, input.name, input.tenantId]);
+      await client.query(`INSERT INTO ledger_accounts (account_id, name, type, tenant_id, account_scope) VALUES ($1, $2, 'ASSET', $3, 'TENANT')`, [accountId, input.name, input.tenantId]);
       const result = await client.query<{ wallet_id: string }>(`INSERT INTO wallets (tenant_id, ledger_account_id) VALUES ($1, $2) RETURNING wallet_id`, [input.tenantId, accountId]);
       await client.query('INSERT INTO wallet_owners (wallet_id, tenant_id, user_id) VALUES ($1, $2, $3)', [result.rows[0]!.wallet_id, input.tenantId, input.ownerUserId]);
       await client.query('COMMIT');
@@ -88,6 +89,16 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     const result = await this.pool.query<{ wallet_id: string; ledger_account_id: string }>(
       'SELECT wallet_id, ledger_account_id FROM wallets WHERE wallet_id = $1 AND tenant_id = $2', [walletId, tenantId]);
     return result.rows[0] ? { walletId: result.rows[0].wallet_id, ledgerAccountId: result.rows[0].ledger_account_id } : null;
+  }
+
+  async findPlatformAccountId(systemKey: PlatformAccountKey): Promise<string> {
+    const result = await this.pool.query<{ account_id: string }>(
+      `SELECT account_id FROM ledger_accounts
+        WHERE account_scope = 'PLATFORM' AND system_key = $1`,
+      [systemKey],
+    );
+    if (!result.rows[0]) throw new DomainNotFoundError(`Platform ledger account not found: ${systemKey}`);
+    return result.rows[0].account_id;
   }
 
   async findWalletForBalance(walletId: string, tenantId: string, userId: string, tenantWideAccess: boolean): Promise<{ walletId: string; ledgerAccountId: string } | null> {
@@ -146,6 +157,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     reversalOfEntryId?: string,
     idempotency?: LedgerIdempotencyContext,
     tenantId?: string,
+    walletPayment?: WalletPaymentAuthorization,
   ): Promise<JournalEntry> {
     const client = await this.pool.connect();
     try {
@@ -157,6 +169,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
           return replay;
         }
       }
+      if (walletPayment) await this.lockWalletOwner(client, walletPayment, tenantId);
       await this.insertEntry(client, entry, reversalOfEntryId, tenantId);
       if (idempotency) {
         await client.query(
@@ -188,6 +201,19 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     } finally {
       client.release();
     }
+  }
+
+  private async lockWalletOwner(client: PoolClient, payment: WalletPaymentAuthorization, tenantId?: string): Promise<void> {
+    if (!payment.actorUserId || !tenantId) throw new DomainNotFoundError('Wallet not found');
+    const owner = await client.query(
+      `SELECT 1 FROM wallet_owners AS owner
+         JOIN wallets AS wallet USING (wallet_id, tenant_id)
+        WHERE owner.wallet_id = $1 AND owner.tenant_id = $2 AND owner.user_id = $3
+          AND wallet.ledger_account_id = $4
+        FOR SHARE OF wallet, owner`,
+      [payment.walletId, tenantId, payment.actorUserId, payment.accountId],
+    );
+    if (!owner.rowCount) throw new DomainNotFoundError('Wallet not found');
   }
 
   private async acquireIdempotency(client: PoolClient, context: LedgerIdempotencyContext): Promise<JournalEntry | null> {
@@ -230,9 +256,9 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     const accountIds = [...new Set(entry.lines.map((line) => line.accountId))].sort();
     const accounts = await client.query<{ account_id: string; type: string }>(
       `SELECT account_id, type FROM ledger_accounts
-        WHERE account_id = ANY($1::uuid[]) ${tenantId ? "AND (tenant_id = $2 OR (tenant_id IS NULL AND account_id = '00000000-0000-4000-8000-000000000001'::uuid))" : ''}
+        WHERE account_id = ANY($1::uuid[]) ${tenantId ? "AND ((account_scope = 'TENANT' AND tenant_id = $2) OR (account_scope = 'PLATFORM' AND system_key = $3))" : ''}
         ORDER BY account_id FOR UPDATE`,
-      tenantId ? [accountIds, tenantId] : [accountIds],
+      tenantId ? [accountIds, tenantId, PLATFORM_ACCOUNT_KEYS.ORDER_CLEARING] : [accountIds],
     );
     if (tenantId && accounts.rowCount !== accountIds.length) {
       throw new DomainNotFoundError('One or more ledger accounts are not available to this tenant');

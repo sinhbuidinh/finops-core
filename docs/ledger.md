@@ -6,10 +6,12 @@ The ledger uses an append-only, double-entry journal with a synchronously mainta
 
 For assets and expenses, debits increase the normal balance and credits reduce it. Liabilities, equity, and revenue use the opposite sign. Wallet accounts are created as assets, so funding debits increase the spendable balance and payment credits reduce it.
 
+Journal entries may carry an optional structured source `reference` (`type` and `id`) in addition to the description and line memos. Wallet payment entries use the payment ID as `reference`; callers with an order, provider transaction, or bank statement ID should use that stable ID when posting. Reversals retain the original source reference and link to the original entry through `reversalOfEntryId`.
+
 ## Wallet posting flow
 
 1. The tenant-scoped API supplies an idempotency key and journal entry.
-2. In one PostgreSQL transaction, the repository claims/locks the idempotency row, loads and locks all referenced ledger account rows in account ID order, and verifies tenant ownership (with the platform clearing account exception).
+2. In one PostgreSQL transaction, the repository claims/locks the idempotency row, loads and locks all referenced ledger account rows in account ID order, and verifies tenant ownership (with an explicit platform scope and the `ORDER_CLEARING` system key for the platform clearing account).
 3. For each wallet account and currency in the entry, the repository computes the signed balance delta. If the resulting normal balance would be below zero, it fails with `INSUFFICIENT_WALLET_BALANCE` before inserting journal rows.
 4. The repository inserts the immutable journal header and lines and upserts balance deltas in a stable account/currency order. The database balance trigger and foreign keys remain a second layer of validation.
 5. The idempotency response and ledger changes commit together. Any error rolls back the journal, balance changes, and idempotency claim.

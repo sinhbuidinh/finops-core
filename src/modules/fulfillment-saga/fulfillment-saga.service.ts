@@ -4,26 +4,32 @@ import type { Pool } from 'pg';
 import { POSTGRES_POOL } from '../../shared/infrastructure/database/database.module.js';
 import { IdempotencyStore, type IdempotencyKeyInput } from '../../shared/infrastructure/idempotency/idempotency-store.js';
 import type { FulfillmentContext } from './application/saga-steps.js';
+import { LedgerService } from '../ledger/ledger.service.js';
 import { OrderState } from './domain/order-state-machine.js';
 
 @Injectable()
 export class FulfillmentSagaService {
-  constructor(@Inject(POSTGRES_POOL) private readonly pool: Pool, private readonly idempotency: IdempotencyStore) {}
+  constructor(@Inject(POSTGRES_POOL) private readonly pool: Pool, private readonly idempotency: IdempotencyStore, private readonly ledger: LedgerService) {}
 
-  async createOrder(input: { tenantId: string; inventoryItemId: string; quantity: number; payment: FulfillmentContext['payment'] }, key: string) {
+  async createOrder(input: { tenantId: string; inventoryItemId: string; quantity: number; payment: FulfillmentContext['payment'] }, key: string, actorUserId: string) {
     if (!key?.trim()) throw new BadRequestException('Idempotency-Key header is required');
     const paymentFields = input.payment && typeof input.payment === 'object' ? Object.keys(input.payment) : [];
-    if (!input.tenantId?.trim() || !input.inventoryItemId?.trim() || !Number.isInteger(input.quantity) || input.quantity <= 0 || !input.payment?.id || !input.payment.walletId?.trim()
+    if (!input.tenantId?.trim() || typeof input.inventoryItemId !== 'string' || !input.inventoryItemId.trim()
+      || !Number.isInteger(input.quantity) || input.quantity <= 0 || !input.payment?.id
+      || typeof input.payment.walletId !== 'string' || !input.payment.walletId.trim()
       || !input.payment.amount || !/^\d+$/.test(input.payment.amount.minorUnits) || !input.payment.amount.currency
       || paymentFields.some((field) => !['id', 'description', 'walletId', 'amount', 'postedAt'].includes(field))
       || (input.payment.postedAt !== undefined && Number.isNaN(new Date(input.payment.postedAt).getTime()))) {
       throw new BadRequestException('Invalid order payload');
     }
+    await this.ledger.requireWalletOwner(input.payment.walletId, input.tenantId, actorUserId);
+
     const id = randomUUID();
     const sagaId = randomUUID();
     const response = { id, tenantId: input.tenantId, state: OrderState.APPROVED, sagaId };
     const persistedInput = {
       ...input,
+      actorUserId,
       payment: { ...input.payment, postedAt: input.payment.postedAt ?? new Date().toISOString() },
     };
     const idem = this.key('orders:create', key, JSON.stringify(input));
@@ -37,10 +43,10 @@ export class FulfillmentSagaService {
         await client.query('BEGIN');
         await client.query(`INSERT INTO fulfillment_orders (id, tenant_id, state, saga_id, payload) VALUES ($1, $2, $5, $3, $4)`, [id, input.tenantId, sagaId, persistedInput, OrderState.APPROVED]);
         await client.query(`INSERT INTO fulfillment_saga_jobs (saga_id, order_id, payload) VALUES ($1, $2, $3)`, [sagaId, id, { ...persistedInput, orderId: id, sagaId }]);
+        await this.idempotency.complete(idem, claim.ownerToken, 202, response, undefined, client);
         await client.query('COMMIT');
       } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; }
       finally { client.release(); }
-      await this.idempotency.complete(idem, claim.ownerToken, 202, response);
       return response;
     } catch (error) { await this.idempotency.release(idem, claim.ownerToken).catch(() => undefined); throw error; }
   }

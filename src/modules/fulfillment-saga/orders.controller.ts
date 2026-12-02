@@ -1,4 +1,5 @@
-import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Post, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Post, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
+import type { Request } from 'express';
 import { FulfillmentSagaService } from './fulfillment-saga.service.js';
 import type { FulfillmentContext } from './application/saga-steps.js';
 import { CurrentTenantId } from '../../shared/infrastructure/tenant/current-tenant.decorator.js';
@@ -15,8 +16,10 @@ export class OrdersController {
     inventoryItemId: string;
     quantity: number;
     payment: FulfillmentContext['payment'];
-  }) {
-    return this.orders.createOrder({ ...body, tenantId }, key);
+  }, @Req() request: Request) {
+    if (!request.user) throw new UnauthorizedException();
+    const { inventoryItemId, quantity, payment } = body ?? {};
+    return this.orders.createOrder({ inventoryItemId, quantity, payment, tenantId }, key, request.user.id);
   }
 
   @Get(':id')

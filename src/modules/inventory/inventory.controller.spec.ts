@@ -1,4 +1,5 @@
 import { InventoryController } from './inventory.controller.js';
+import { InventoryItem } from './domain/inventory-item.js';
 
 describe('InventoryController', () => {
   const inventory = {
@@ -9,8 +10,9 @@ describe('InventoryController', () => {
   beforeEach(() => vi.clearAllMocks());
 
   it('forwards each route operation to the service', async () => {
+    inventory.getItem.mockResolvedValueOnce(InventoryItem.create({ tenantId: 'tenant-1', id: 'sku', totalQty: 2, reservedQty: 1 }));
     await controller.createItem('tenant-1', { id: 'sku', totalQty: 2 });
-    await controller.getItem('tenant-1', 'sku');
+    await expect(controller.getItem('tenant-1', 'sku')).resolves.toMatchObject({ totalQty: 2, reservedQty: 1, availableQty: 1 });
     await controller.reserve('tenant-1', 'sku', 1);
     await controller.release('tenant-1', 'r1');
     expect(inventory.createItem).toHaveBeenCalledWith({ tenantId: 'tenant-1', id: 'sku', totalQty: 2 });

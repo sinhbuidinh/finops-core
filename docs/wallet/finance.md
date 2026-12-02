@@ -37,7 +37,9 @@ curl -i "$BASE_URL/ledger/wallets/$WALLET_ID/balance" \
 
 The owner must be a member of the selected tenant. Tenant finance managers, tenant admins, and super admins may also read tenant wallets for support and reconciliation. Other tenant users cannot read that wallet's balance.
 
-The balance response is per currency and reports `balanceMinorUnits` as a signed normal balance in the account's minor units. Positive is a debit-normal balance for `ASSET`/`EXPENSE` accounts and a credit-normal balance for `LIABILITY`/`EQUITY`/`REVENUE` accounts. A wallet is an `ASSET` account, so a positive wallet balance means funds recorded in that wallet; a negative value is not expected because wallet postings enforce a nonnegative balance. This endpoint currently reports posted ledger funds, and for a wallet those posted funds are the spendable amount enforced by posting. There is no separate pending or authorized balance yet.
+Order payments require wallet ownership. The API records the authenticated owner when it accepts the order, and the settlement transaction verifies that ownership again before debiting the wallet. Previously queued orders without a recorded actor can replay an already committed payment while its idempotency record is valid. They require a new order from the wallet owner if payment has yet to post.
+
+The response is an array with one row per currency. Each row includes `accountId`, `accountName`, `accountType`, `currency`, and `balanceMinorUnits`. The amount is a signed normal balance in minor units. Positive is a debit-normal balance for `ASSET`/`EXPENSE` accounts and a credit-normal balance for `LIABILITY`/`EQUITY`/`REVENUE` accounts. A wallet is an `ASSET` account, so a positive wallet balance means funds recorded in that wallet; a negative value is not expected because wallet postings enforce a nonnegative balance. This endpoint currently reports posted ledger funds, and for a wallet those posted funds are the spendable amount enforced by posting. There is no separate pending or authorized balance yet. Do not sum rows with different currencies.
 
 ## Posting permissions and references
 
@@ -49,7 +51,7 @@ Account existence, tenant ownership, single-currency entries, and balanced debit
 
 ## Smoke test direct posting
 
-This balanced, zero-net entry uses the platform clearing account on both lines. It verifies the finance role and posting endpoint without crediting a wallet or representing a deposit. Use a unique journal entry ID and idempotency key each time.
+This balanced, zero-net entry uses the same tenant-owned account on both lines. Replace `ACCOUNT_ID` with an existing account UUID from trusted finance records. It verifies the finance role and posting endpoint without crediting a wallet or representing a deposit. Use a unique journal entry ID and idempotency key each time.
 
 ```sh
 curl -i -X POST "$BASE_URL/ledger/entries" \
@@ -61,8 +63,8 @@ curl -i -X POST "$BASE_URL/ledger/entries" \
     "id":"finance-smoke-001",
     "description":"Finance role posting smoke test",
     "lines":[
-      {"accountId":"00000000-0000-4000-8000-000000000001","side":"DEBIT","amount":{"minorUnits":"1","currency":"USD"}},
-      {"accountId":"00000000-0000-4000-8000-000000000001","side":"CREDIT","amount":{"minorUnits":"1","currency":"USD"}}
+      {"accountId":"ACCOUNT_ID","side":"DEBIT","amount":{"minorUnits":"1","currency":"USD"}},
+      {"accountId":"ACCOUNT_ID","side":"CREDIT","amount":{"minorUnits":"1","currency":"USD"}}
     ]
   }'
 ```

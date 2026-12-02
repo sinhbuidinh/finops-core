@@ -14,7 +14,17 @@ export class InventoryController {
   }
 
   @Get('items/:id')
-  getItem(@CurrentTenantId() tenantId: string, @Param('id') id: string) { return this.inventory.getItem(tenantId, id); }
+  async getItem(@CurrentTenantId() tenantId: string, @Param('id') id: string) {
+    const item = await this.inventory.getItem(tenantId, id);
+    return {
+      tenantId: item.tenantId,
+      id: item.id,
+      totalQty: item.totalQty,
+      reservedQty: item.reservedQty,
+      version: item.version,
+      availableQty: item.availableQty,
+    };
+  }
 
   @Post('items/:id/reservations')
   reserve(@CurrentTenantId() tenantId: string, @Param('id') id: string, @Body('quantity', ParseIntPipe) quantity: number) {

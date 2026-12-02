@@ -6,6 +6,9 @@ import { Pool } from 'pg';
 const projectRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const migrationsDir = join(projectRoot, 'src/shared/infrastructure/database/migrations');
 const migrationLockKey = 'finops-core:db-migrate';
+const migrationAliases = new Map([
+  ['015_ledger_account_uuid_and_nonnegative_balances.sql', '015_ledger_account_uuid.sql'],
+]);
 
 export async function applyMigrations(pool, files, readMigration, { baseline = false, log = console.log } = {}) {
   const migrations = files.filter((file) => file.endsWith('.sql')).sort((a, b) => a.localeCompare(b, 'en'));
@@ -48,7 +51,7 @@ export async function applyMigrations(pool, files, readMigration, { baseline = f
     let applied = 0;
     let skipped = 0;
     for (const file of migrations) {
-      if (appliedMigrations.has(file)) {
+      if (appliedMigrations.has(file) || appliedMigrations.has(migrationAliases.get(file))) {
         skipped++;
         log(`Skipping ${file}; already applied.`);
         continue;

@@ -16,6 +16,42 @@ function makeEntry() {
 }
 
 describe('PostgresLedgerEntryRepository', () => {
+  it('resolves platform account keys and applies wallet owner or tenant-wide balance access', async () => {
+    const query = vi.fn()
+      .mockResolvedValueOnce({ rows: [{ account_id: 'platform-account' }] })
+      .mockResolvedValueOnce({ rows: [{ wallet_id: 'wallet-1', ledger_account_id: 'account-1' }] })
+      .mockResolvedValueOnce({ rows: [] })
+      .mockResolvedValueOnce({ rows: [{ wallet_id: 'wallet-1', ledger_account_id: 'account-1' }] });
+    const repository = new PostgresLedgerEntryRepository({ query } as unknown as Pool);
+    await expect(repository.findPlatformAccountId('ORDER_CLEARING')).resolves.toBe('platform-account');
+    await expect(repository.findWalletForBalance('wallet-1', 'tenant-1', 'owner-1', false)).resolves.toEqual({ walletId: 'wallet-1', ledgerAccountId: 'account-1' });
+    await expect(repository.findWalletForBalance('wallet-1', 'tenant-1', 'other-user', false)).resolves.toBeNull();
+    await expect(repository.findWalletForBalance('wallet-1', 'tenant-1', 'other-user', true)).resolves.toEqual({ walletId: 'wallet-1', ledgerAccountId: 'account-1' });
+    expect(query.mock.calls[1]?.[1]).toEqual(['wallet-1', 'tenant-1', 'owner-1', false]);
+  });
+
+  it('reports a missing platform account key', async () => {
+    const repository = new PostgresLedgerEntryRepository({ query: vi.fn().mockResolvedValue({ rows: [] }) } as unknown as Pool);
+    await expect(repository.findPlatformAccountId('ORDER_CLEARING')).rejects.toThrow(DomainNotFoundError);
+  });
+
+  it('maps tenant-scoped wallet lookup and rejects accounts outside the tenant', async () => {
+    const query = vi.fn().mockResolvedValueOnce({ rows: [{ wallet_id: 'wallet-1', ledger_account_id: 'account-1' }] }).mockResolvedValueOnce({ rows: [] });
+    const repository = new PostgresLedgerEntryRepository({ query } as unknown as Pool);
+    await expect(repository.findWallet('wallet-1', 'tenant-1')).resolves.toEqual({ walletId: 'wallet-1', ledgerAccountId: 'account-1' });
+    await expect(repository.findWallet('wallet-1', 'tenant-2')).resolves.toBeNull();
+  });
+
+  it('rejects tenant posting when one or more account ids are unavailable', async () => {
+    const query = vi.fn().mockResolvedValueOnce({ rows: [], rowCount: 0 });
+    const client = { query: vi.fn(async (sql: string) => sql.includes('SELECT account_id, type')
+      ? { rows: [], rowCount: 0 }
+      : { rows: [], rowCount: 1 }), release: vi.fn() };
+    const repository = new PostgresLedgerEntryRepository({ connect: vi.fn().mockResolvedValue(client), query } as unknown as Pool);
+    await expect(repository.save(makeEntry(), undefined, 'tenant-1')).rejects.toThrow(DomainNotFoundError);
+    expect(client.query.mock.calls.at(-1)?.[0]).toBe('ROLLBACK');
+  });
+
   it('creates wallets transactionally and maps duplicate wallet errors', async () => {
     const client = { query: vi.fn().mockImplementation(async (sql: string) => sql.includes('INSERT INTO wallets') ? { rows: [{ wallet_id: '11111111-1111-4111-8111-111111111111' }] } : { rows: [] }), release: vi.fn() };
     const repository = new PostgresLedgerEntryRepository({ connect: vi.fn().mockResolvedValue(client) } as unknown as Pool);
@@ -128,7 +164,7 @@ describe('PostgresLedgerEntryRepository', () => {
 
     await repository.saveReversal('entry-1', reversal);
     const header = query.mock.calls.find(([sql]) => String(sql).includes('INSERT INTO journal_entries'));
-    expect(header?.[1]).toEqual(['entry-2', expect.any(String), reversal.postedAt, 'entry-1', null]);
+    expect(header?.[1]).toEqual(['entry-2', expect.any(String), reversal.postedAt, 'entry-1', null, null]);
   });
 
   it('rolls back when an insert fails', async () => {

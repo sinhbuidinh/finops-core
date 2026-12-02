@@ -17,13 +17,14 @@ function setup() {
     complete: vi.fn().mockResolvedValue(undefined),
     release: vi.fn().mockResolvedValue(undefined),
   };
-  return { service: new FulfillmentSagaService(pool as never, idempotency as never), pool, client, clientQuery, release, idempotency };
+  const ledger = { requireWalletOwner: vi.fn().mockResolvedValue({}) };
+  return { service: new FulfillmentSagaService(pool as never, idempotency as never, ledger as never), pool, client, clientQuery, release, idempotency };
 }
 
 describe('FulfillmentSagaService', () => {
   it('validates order keys and payload fields before acquiring idempotency', async () => {
     const { service, idempotency } = setup();
-    await expect(service.createOrder(payload, ' ')).rejects.toThrow(BadRequestException);
+    await expect(service.createOrder(payload, ' ', 'actor-1')).rejects.toThrow(BadRequestException);
     for (const invalid of [
       { ...payload, tenantId: '' }, { ...payload, inventoryItemId: '' }, { ...payload, quantity: 0 },
       { ...payload, quantity: 1.5 }, { ...payload, payment: { ...payload.payment, id: '' } },
@@ -31,18 +32,19 @@ describe('FulfillmentSagaService', () => {
       { ...payload, payment: { ...payload.payment, walletId: '' } },
       { ...payload, payment: { ...payload.payment, lines: [{ accountId: 'attacker-account' }] } },
       { ...payload, payment: { ...payload.payment, postedAt: 'invalid-date' } },
-    ]) await expect(service.createOrder(invalid, 'key')).rejects.toThrow(BadRequestException);
+    ]) await expect(service.createOrder(invalid, 'key', 'actor-1')).rejects.toThrow(BadRequestException);
     expect(idempotency.acquire).not.toHaveBeenCalled();
   });
 
   it('persists an order and saga job, then caches the accepted response', async () => {
-    const { service, clientQuery, release, idempotency } = setup();
-    const result = await service.createOrder(payload, 'key');
+    const { service, client, clientQuery, release, idempotency } = setup();
+    const result = await service.createOrder(payload, 'key', 'actor-1');
     expect(result).toMatchObject({ tenantId: 'tenant-1', state: OrderState.APPROVED });
     expect(clientQuery.mock.calls.map(([sql]) => sql)).toEqual(expect.arrayContaining(['BEGIN', 'COMMIT']));
     expect(clientQuery).toHaveBeenCalledTimes(4);
     expect(release).toHaveBeenCalledOnce();
-    expect(idempotency.complete).toHaveBeenCalledWith(expect.objectContaining({ scope: 'orders:create', key: 'key' }), 'owner-1', 202, result);
+    expect(idempotency.complete).toHaveBeenCalledWith(expect.objectContaining({ scope: 'orders:create', key: 'key' }), 'owner-1', 202, result, undefined, client);
+    expect(idempotency.complete.mock.invocationCallOrder[0]).toBeLessThan(clientQuery.mock.invocationCallOrder[3]!);
   });
 
   it.each([
@@ -52,15 +54,15 @@ describe('FulfillmentSagaService', () => {
   ])('handles create-order idempotency claim %s', async (claim, kind) => {
     const { service, idempotency, pool } = setup();
     idempotency.acquire.mockResolvedValueOnce(claim as never);
-    if (kind === 'completed') await expect(service.createOrder(payload, 'key')).resolves.toEqual({ id: 'existing' });
-    else await expect(service.createOrder(payload, 'key')).rejects.toThrow(ConflictException);
+    if (kind === 'completed') await expect(service.createOrder(payload, 'key', 'actor-1')).resolves.toEqual({ id: 'existing' });
+    else await expect(service.createOrder(payload, 'key', 'actor-1')).rejects.toThrow(ConflictException);
     expect(pool.connect).not.toHaveBeenCalled();
   });
 
   it('rolls back and releases its idempotency claim when order persistence fails', async () => {
     const { service, clientQuery, release, idempotency } = setup();
     clientQuery.mockRejectedValueOnce(new Error('insert failed'));
-    await expect(service.createOrder(payload, 'key')).rejects.toThrow('insert failed');
+    await expect(service.createOrder(payload, 'key', 'actor-1')).rejects.toThrow('insert failed');
     expect(clientQuery).toHaveBeenCalledWith('ROLLBACK');
     expect(release).toHaveBeenCalledOnce();
     expect(idempotency.release).toHaveBeenCalledOnce();
@@ -74,7 +76,7 @@ describe('FulfillmentSagaService', () => {
       return { rows: [] };
     });
     idempotency.release.mockRejectedValueOnce(new Error('release failed'));
-    await expect(service.createOrder(payload, 'key')).rejects.toThrow('begin failed');
+    await expect(service.createOrder(payload, 'key', 'actor-1')).rejects.toThrow('begin failed');
   });
 
   it('reads orders within their tenant and reports missing orders', async () => {

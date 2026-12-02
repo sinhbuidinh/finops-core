@@ -88,8 +88,9 @@ export class IdempotencyStore {
     responseStatus: number,
     responseBody: unknown,
     ttlMs = 24 * 60 * 60 * 1000,
+    executor: Pick<Pool, 'query'> = this.pool,
   ): Promise<void> {
-    const result = await this.pool.query(
+    const result = await executor.query(
       `UPDATE idempotency_keys
           SET state = 'COMPLETED', owner_token = NULL, lease_expires_at = NULL,
               response_status = $4, response_body = $5,

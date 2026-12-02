@@ -20,6 +20,7 @@ describe('LedgerService', () => {
       createWallet: vi.fn().mockResolvedValue({ walletId: 'wallet-1', tenantId: 'tenant-1', ledgerAccountId: 'wallet-account:wallet-1' }),
       findWallet: vi.fn().mockResolvedValue({ walletId: 'wallet-1', ledgerAccountId: 'wallet-account:wallet-1' }),
       findWalletForBalance: vi.fn().mockResolvedValue({ walletId: 'wallet-1', ledgerAccountId: 'wallet-account:wallet-1' }),
+      findPlatformAccountId: vi.fn().mockResolvedValue('clearing-account-id'),
       getBalance: vi.fn().mockResolvedValue([]),
       getHistory: vi.fn().mockResolvedValue(history),
     };
@@ -77,21 +78,24 @@ describe('LedgerService', () => {
     await expect(service.createWallet('tenant-1', 'Main', 'user-1')).resolves.toEqual({ walletId: 'wallet-1', tenantId: 'tenant-1' });
     expect(entries.createWallet).toHaveBeenCalledWith({ tenantId: 'tenant-1', name: 'Main', ownerUserId: 'user-1' });
     await expect(service.findWallet('wallet-1', 'tenant-1')).resolves.toEqual({ walletId: 'wallet-1', ledgerAccountId: 'wallet-account:wallet-1' });
+    await expect(service.findWalletForBalance('wallet-1', 'tenant-1', 'user-1', true)).resolves.toEqual({ walletId: 'wallet-1', ledgerAccountId: 'wallet-account:wallet-1' });
+    expect(entries.findWalletForBalance).toHaveBeenCalledWith('wallet-1', 'tenant-1', 'user-1', true);
 
     await service.postWalletPayment({
-      tenantId: 'tenant-1', walletId: 'wallet-1', entryId: 'payment-1', description: 'Order payment',
+      tenantId: 'tenant-1', actorUserId: 'user-1', walletId: 'wallet-1', entryId: 'payment-1', description: 'Order payment',
       postedAt: '2026-01-02T00:00:00.000Z', amount: { minorUnits: '25', currency: 'USD' },
     }, 'payment-key');
-    const [payment, context, tenantId] = post.execute.mock.calls[0]!;
+    const [payment, context, tenantId, authorization] = post.execute.mock.calls[0]!;
     expect(payment.lines.map((line: { accountId: string; side: string; amount: Money }) => [line.accountId, line.side, line.amount.minorUnits])).toEqual([
-      ['platform:order-clearing', 'DEBIT', 25n], ['wallet-account:wallet-1', 'CREDIT', 25n],
+      ['clearing-account-id', 'DEBIT', 25n], ['wallet-account:wallet-1', 'CREDIT', 25n],
     ]);
-    expect(context).toMatchObject({ scope: 'ledger:post', key: 'payment-key' });
+    expect(context).toMatchObject({ scope: 'ledger:post:tenant:tenant-1', key: 'payment-key' });
     expect(context.fingerprint).toMatch(/^[a-f0-9]{64}$/);
     expect(tenantId).toBe('tenant-1');
+    expect(authorization).toEqual({ walletId: 'wallet-1', accountId: 'wallet-account:wallet-1', actorUserId: 'user-1' });
 
     await service.postWalletPayment({
-      tenantId: 'tenant-1', walletId: 'wallet-1', entryId: 'payment-2', description: 'Payment without explicit date',
+      tenantId: 'tenant-1', actorUserId: 'user-1', walletId: 'wallet-1', entryId: 'payment-2', description: 'Payment without explicit date',
       amount: { minorUnits: '5', currency: 'USD' },
     }, 'payment-key-2');
     expect(post.execute.mock.calls[1]?.[0].postedAt).toBeInstanceOf(Date);

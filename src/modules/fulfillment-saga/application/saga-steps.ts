@@ -6,6 +6,7 @@ export interface FulfillmentContext {
   readonly sagaId: string;
   readonly orderId: string;
   readonly tenantId: string;
+  readonly actorUserId?: string;
   readonly inventoryItemId: string;
   readonly quantity: number;
   readonly payment: {
@@ -39,7 +40,7 @@ export class SettleLedgerPaymentStep implements SagaStep<FulfillmentContext, str
   async execute(context: FulfillmentContext): Promise<string> {
     await context.onPaymentStarting?.();
     const posted = await this.ledger.postWalletPayment({
-      tenantId: context.tenantId, walletId: context.payment.walletId, entryId: context.payment.id,
+      tenantId: context.tenantId, actorUserId: context.actorUserId, walletId: context.payment.walletId, entryId: context.payment.id,
       description: context.payment.description, postedAt: context.payment.postedAt,
       amount: context.payment.amount,
     }, { scope: 'fulfillment:saga:post', key: context.sagaId, fingerprint: context.payment.id });

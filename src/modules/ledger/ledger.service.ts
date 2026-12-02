@@ -6,6 +6,7 @@ import { ReverseJournalEntryUseCase } from './application/reverse-journal-entry.
 import type { JournalEntryInput } from './domain/journal-entry.js';
 import type { LedgerIdempotencyContext } from './application/ledger-entry-repository.port.js';
 import { JournalEntry } from './domain/journal-entry.js';
+import { PLATFORM_ACCOUNT_KEYS } from './domain/ledger-account.js';
 import { Money } from '../../shared/domain/money.js';
 import { NotFoundException } from '@nestjs/common';
 import { PostgresLedgerEntryRepository } from './infrastructure/postgres-ledger-entry.repository.js';
@@ -19,7 +20,7 @@ export class LedgerService {
   ) {}
 
   post(input: JournalEntryInput, key: string, tenantId?: string) {
-    return this.postEntry.execute(input, this.idempotency('ledger:post', key, { tenantId, input }), tenantId);
+    return this.postEntry.execute(input, this.idempotency('ledger:post', key, { tenantId, input }, tenantId), tenantId);
   }
 
   async createWallet(tenantId: string, name: string, ownerUserId: string) {
@@ -33,18 +34,31 @@ export class LedgerService {
     return this.entries.findWalletForBalance(walletId, tenantId, userId, tenantWideAccess);
   }
 
-  async postWalletPayment(input: { tenantId: string; walletId: string; entryId: string; description: string; postedAt?: string; amount: { minorUnits: string; currency: string } }, key: string) {
+  async requireWalletOwner(walletId: string, tenantId: string, actorUserId?: string) {
+    const wallet = actorUserId && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(walletId)
+      ? await this.entries.findWalletForBalance(walletId, tenantId, actorUserId, false)
+      : null;
+    if (!wallet) throw new NotFoundException('Wallet not found');
+    return wallet;
+  }
+
+  async postWalletPayment(input: { tenantId: string; actorUserId?: string; walletId: string; entryId: string; description: string; postedAt?: string; amount: { minorUnits: string; currency: string } }, key: string) {
     const wallet = await this.entries.findWallet(input.walletId, input.tenantId);
     if (!wallet) throw new NotFoundException('Wallet not found');
+    const clearingAccountId = await this.entries.findPlatformAccountId(PLATFORM_ACCOUNT_KEYS.ORDER_CLEARING);
     const entry = JournalEntry.create({
       id: input.entryId, description: input.description,
+      reference: { type: 'payment', id: input.entryId },
       postedAt: input.postedAt ? new Date(input.postedAt) : undefined,
       lines: [
-        { accountId: '00000000-0000-4000-8000-000000000001', side: 'DEBIT', amount: Money.fromMinorUnits(BigInt(input.amount.minorUnits), input.amount.currency) },
+        { accountId: clearingAccountId, side: 'DEBIT', amount: Money.fromMinorUnits(BigInt(input.amount.minorUnits), input.amount.currency) },
         { accountId: wallet.ledgerAccountId, side: 'CREDIT', amount: Money.fromMinorUnits(BigInt(input.amount.minorUnits), input.amount.currency) },
       ],
     });
-    return this.postEntry.execute(entry, this.idempotency('ledger:post', key, { tenantId: input.tenantId, entry }), input.tenantId);
+    const idempotency = this.idempotency('ledger:post', key, { tenantId: input.tenantId, entry }, input.tenantId);
+    return this.postEntry.execute(entry, idempotency, input.tenantId, {
+      walletId: input.walletId, accountId: wallet.ledgerAccountId, actorUserId: input.actorUserId,
+    });
   }
 
   reverse(originalEntryId: string, reversalEntryId: string, key: string, tenantId?: string) {
@@ -52,7 +66,7 @@ export class LedgerService {
     return this.reverseEntry.execute({
       ...request,
       tenantId,
-      idempotency: this.idempotency('ledger:reverse', key, { tenantId, request }),
+      idempotency: this.idempotency('ledger:reverse', key, { tenantId, request }, tenantId),
     });
   }
 
@@ -75,9 +89,9 @@ export class LedgerService {
     };
   }
 
-  private idempotency(scope: string, key: string, payload: unknown): LedgerIdempotencyContext {
+  private idempotency(scope: string, key: string, payload: unknown, tenantId?: string): LedgerIdempotencyContext {
     const fingerprint = createHash('sha256').update(stableJson(payload)).digest('hex');
-    return { scope, key, fingerprint };
+    return { scope: tenantId ? scope + ':tenant:' + tenantId : scope, key, fingerprint };
   }
 }
 
