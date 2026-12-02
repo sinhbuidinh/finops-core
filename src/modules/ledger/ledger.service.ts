@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
+import type { PoolClient } from 'pg';
 import { DomainValidationError } from '../../shared/domain/domain-error.js';
 import { PostJournalEntryUseCase } from './application/post-journal-entry.use-case.js';
 import { ReverseJournalEntryUseCase } from './application/reverse-journal-entry.use-case.js';
@@ -42,7 +43,18 @@ export class LedgerService {
     return wallet;
   }
 
-  async postWalletPayment(input: { tenantId: string; actorUserId?: string; walletId: string; entryId: string; description: string; postedAt?: string; amount: { minorUnits: string; currency: string } }, key: string) {
+  authorizeOrderPayment(client: PoolClient, input: {
+    orderId: string; tenantId: string; actorUserId: string; walletId: string; accountId: string;
+    amount: { minorUnits: string; currency: string };
+  }) {
+    const amount = Money.fromMinorUnits(BigInt(input.amount.minorUnits), input.amount.currency);
+    if (amount.minorUnits <= 0n || amount.minorUnits > 9223372036854775807n) {
+      throw new DomainValidationError('Payment amount must be positive and fit in a journal line', 'INVALID_JOURNAL_AMOUNT');
+    }
+    return this.entries.authorizeOrderPayment(client, input.orderId, input, amount, input.tenantId);
+  }
+
+  async postWalletPayment(input: { tenantId: string; actorUserId?: string; holdOrderId?: string; walletId: string; entryId: string; description: string; postedAt?: string; amount: { minorUnits: string; currency: string } }, key: string) {
     const wallet = await this.entries.findWallet(input.walletId, input.tenantId);
     if (!wallet) throw new NotFoundException('Wallet not found');
     const clearingAccountId = await this.entries.findPlatformAccountId(PLATFORM_ACCOUNT_KEYS.ORDER_CLEARING);
@@ -55,9 +67,12 @@ export class LedgerService {
         { accountId: wallet.ledgerAccountId, side: 'CREDIT', amount: Money.fromMinorUnits(BigInt(input.amount.minorUnits), input.amount.currency) },
       ],
     });
-    const idempotency = this.idempotency('ledger:post', key, { tenantId: input.tenantId, entry }, input.tenantId);
+    const idempotency = this.idempotency('ledger:post', key, {
+      tenantId: input.tenantId, entry, ...(input.holdOrderId ? { holdOrderId: input.holdOrderId } : {}),
+    }, input.tenantId);
     return this.postEntry.execute(entry, idempotency, input.tenantId, {
       walletId: input.walletId, accountId: wallet.ledgerAccountId, actorUserId: input.actorUserId,
+      ...(input.holdOrderId ? { holdOrderId: input.holdOrderId } : {}),
     });
   }
 

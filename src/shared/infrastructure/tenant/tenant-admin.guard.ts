@@ -10,7 +10,7 @@ export class TenantAdminGuard implements CanActivate {
   async canActivate(context: ExecutionContext): Promise<boolean> {
     const request = context.switchToHttp().getRequest<Request>();
     const tenantParam = request.params.tenantId;
-    const tenantId = typeof tenantParam === 'string' ? tenantParam.trim() : '';
+    const tenantId = typeof tenantParam === 'string' && tenantParam === tenantParam.trim() ? tenantParam : '';
     if (!tenantId) throw new UnauthorizedException('Tenant ID is required');
     const user = await this.auth.authenticate(request);
     if (user.role !== USER_ROLE.SUPER_ADMIN &&

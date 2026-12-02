@@ -4,9 +4,8 @@ import type { Pool, PoolClient } from 'pg';
 import { POSTGRES_POOL } from '../../../shared/infrastructure/database/database.module.js';
 import type { FulfillmentContext } from '../application/saga-steps.js';
 import { FulfillmentSaga } from '../application/fulfillment-saga.js';
+import { SagaJobState } from '../application/saga-job-state.js';
 import { OrderState } from '../domain/order-state-machine.js';
-
-const SagaJobState = { PENDING: 'PENDING', RUNNING: 'RUNNING', COMPLETED: 'COMPLETED', FAILED: 'FAILED' } as const;
 
 @Injectable()
 export class FulfillmentSagaWorker implements OnModuleInit, OnModuleDestroy {
@@ -31,13 +30,13 @@ export class FulfillmentSagaWorker implements OnModuleInit, OnModuleDestroy {
       await db.query('BEGIN');
       const claimed = await db.query<{ saga_id: string; order_id: string; payload: FulfillmentContext; attempts: number }>(
         `SELECT saga_id, order_id, payload, attempts FROM fulfillment_saga_jobs
-          WHERE (state = 'PENDING' AND available_at <= now())
-             OR (state = 'RUNNING' AND locked_at <= now() - interval '60 seconds')
+          WHERE (state = '${SagaJobState.PENDING}' AND available_at <= now())
+             OR (state = '${SagaJobState.RUNNING}' AND locked_at <= now() - interval '60 seconds')
           ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT 1`,
       );
       row = claimed.rows[0];
       if (!row) { await db.query('COMMIT'); return; }
-      await db.query(`UPDATE fulfillment_saga_jobs SET state = 'RUNNING', attempts = attempts + 1, locked_at = now() WHERE saga_id = $1`, [row.saga_id]);
+      await db.query(`UPDATE fulfillment_saga_jobs SET state = '${SagaJobState.RUNNING}', attempts = attempts + 1, locked_at = now() WHERE saga_id = $1`, [row.saga_id]);
       await db.query(`UPDATE fulfillment_orders SET state = $2, updated_at = now() WHERE id = $1 AND state = $3`, [row.order_id, OrderState.RESERVING_STOCK, OrderState.APPROVED]);
       await db.query('COMMIT');
       await this.saga.execute({
@@ -64,8 +63,8 @@ export class FulfillmentSagaWorker implements OnModuleInit, OnModuleDestroy {
           await this.finish(row.saga_id, row.order_id, SagaJobState.FAILED, { sagaId: row.saga_id, orderId: row.order_id, error: error instanceof Error ? error.message : String(error) });
         } else {
           await this.pool.query(
-            `UPDATE fulfillment_saga_jobs SET state = 'PENDING', locked_at = NULL, available_at = now() + ($2 * interval '1 millisecond'), last_error = $3
-              WHERE saga_id = $1 AND state = 'RUNNING'`, [row.saga_id, delay, message],
+            `UPDATE fulfillment_saga_jobs SET state = '${SagaJobState.PENDING}', locked_at = NULL, available_at = now() + ($2 * interval '1 millisecond'), last_error = $3
+              WHERE saga_id = $1 AND state = '${SagaJobState.RUNNING}'`, [row.saga_id, delay, message],
           );
         }
       }

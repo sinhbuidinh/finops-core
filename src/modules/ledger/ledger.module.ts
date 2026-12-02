@@ -1,3 +1,4 @@
+import { TenantQuotaModule } from '../tenant-quota/tenant-quota.module.js';
 import { Module } from '@nestjs/common';
 import { DatabaseModule } from '../../shared/infrastructure/database/database.module.js';
 import { PostJournalEntryUseCase } from './application/post-journal-entry.use-case.js';
@@ -8,7 +9,7 @@ import { LedgerService } from './ledger.service.js';
 import { PostgresLedgerEntryRepository } from './infrastructure/postgres-ledger-entry.repository.js';
 
 @Module({
-  imports: [DatabaseModule],
+  imports: [TenantQuotaModule, DatabaseModule],
   controllers: [LedgerController],
   providers: [
     PostgresLedgerEntryRepository,

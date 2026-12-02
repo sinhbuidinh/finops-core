@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
 import { DomainConflictError, DomainNotFoundError, DomainValidationError } from '../../../shared/domain/domain-error.js';
+import { WalletPaymentHoldState } from '../domain/wallet-payment-hold-state.js';
 import { Money } from '../../../shared/domain/money.js';
 import { POSTGRES_POOL } from '../../../shared/infrastructure/database/database.module.js';
 import type { Pool, PoolClient } from 'pg';
@@ -8,6 +9,10 @@ import { JournalEntry } from '../domain/journal-entry.js';
 import type { JournalLine } from '../domain/journal-entry.js';
 import { PLATFORM_ACCOUNT_KEYS, type PlatformAccountKey } from '../domain/ledger-account.js';
 import type { LedgerEntryRepositoryPort, LedgerIdempotencyContext, WalletPaymentAuthorization } from '../application/ledger-entry-repository.port.js';
+
+const AUTHORIZED_HOLD_TOTAL = `SELECT COALESCE(sum(hold.amount_minor_units), 0)
+  FROM wallet_payment_holds hold
+  WHERE hold.account_id = balance.account_id AND hold.currency = balance.currency AND hold.state = '${WalletPaymentHoldState.AUTHORIZED}'`;
 
 interface EntryRow {
   entry_id: string;
@@ -25,6 +30,9 @@ export interface LedgerAccountBalance {
   readonly currency: string | null;
   /** Signed normal balance in minor units. */
   readonly balanceMinorUnits: string;
+  readonly postedMinorUnits: string;
+  readonly availableMinorUnits: string;
+  readonly pendingOutgoingMinorUnits: string;
 }
 
 @Injectable()
@@ -114,12 +122,24 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     return result.rows[0] ? { walletId: result.rows[0].wallet_id, ledgerAccountId: result.rows[0].ledger_account_id } : null;
   }
 
+  async authorizeOrderPayment(client: PoolClient, orderId: string, payment: WalletPaymentAuthorization, amount: Money, tenantId: string): Promise<void> {
+    await this.lockWalletOwner(client, payment, tenantId);
+    await client.query('SELECT 1 FROM ledger_accounts WHERE account_id = $1 FOR UPDATE', [payment.accountId]);
+    await this.ensureWalletFunds(client, payment.accountId, amount.currency, -amount.minorUnits);
+    await client.query(
+      `INSERT INTO wallet_payment_holds (order_id, account_id, currency, amount_minor_units, state)
+       VALUES ($1, $2, $3, $4, '${WalletPaymentHoldState.AUTHORIZED}')`,
+      [orderId, payment.accountId, amount.currency, amount.minorUnits.toString()],
+    );
+  }
+
   async getBalance(accountId: string, tenantId: string): Promise<LedgerAccountBalance[]> {
     const result = await this.pool.query<{
-      account_id: string; name: string; type: string; currency: string; balance_minor_units: string;
+      account_id: string; name: string; type: string; currency: string; balance_minor_units: string; held_minor_units: string;
     }>(
       `SELECT account.account_id, account.name, account.type, balance.currency,
-              balance.balance_minor_units::text AS balance_minor_units
+              balance.balance_minor_units::text AS balance_minor_units,
+              (${AUTHORIZED_HOLD_TOTAL})::text AS held_minor_units
          FROM ledger_accounts account
          LEFT JOIN ledger_account_balances balance ON balance.account_id = account.account_id
         WHERE account.account_id = $1 AND account.tenant_id = $2
@@ -133,6 +153,9 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
       accountType: row.type,
       currency: row.currency,
       balanceMinorUnits: row.balance_minor_units ?? '0',
+      postedMinorUnits: row.balance_minor_units ?? '0',
+      availableMinorUnits: (BigInt(row.balance_minor_units ?? '0') - BigInt(row.held_minor_units ?? '0')).toString(),
+      pendingOutgoingMinorUnits: row.held_minor_units ?? '0',
     }));
   }
 
@@ -170,7 +193,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
         }
       }
       if (walletPayment) await this.lockWalletOwner(client, walletPayment, tenantId);
-      await this.insertEntry(client, entry, reversalOfEntryId, tenantId);
+      const posted = await this.insertEntry(client, entry, reversalOfEntryId, tenantId, walletPayment);
       if (idempotency) {
         await client.query(
           `UPDATE idempotency_keys
@@ -178,11 +201,11 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
                   response_status = 201, response_body = $4::jsonb,
                   expires_at = now() + interval '24 hours', updated_at = now()
             WHERE scope = $1 AND key = $2 AND fingerprint = $3 AND state = 'IN_PROGRESS'`,
-          [idempotency.scope, idempotency.key, idempotency.fingerprint, JSON.stringify(this.toStored(entry))],
+          [idempotency.scope, idempotency.key, idempotency.fingerprint, JSON.stringify(this.toStored(posted))],
         );
       }
       await client.query('COMMIT');
-      return entry;
+      return posted;
     } catch (error) {
       await client.query('ROLLBACK').catch(() => undefined);
       if (isUniqueViolation(error)) {
@@ -252,7 +275,7 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     throw new DomainConflictError('A request with this idempotency key is already in progress', 'IDEMPOTENCY_IN_PROGRESS');
   }
 
-  private async insertEntry(client: PoolClient, entry: JournalEntry, reversalOfEntryId?: string, tenantId?: string): Promise<void> {
+  private async insertEntry(client: PoolClient, entry: JournalEntry, reversalOfEntryId?: string, tenantId?: string, walletPayment?: WalletPaymentAuthorization): Promise<JournalEntry> {
     const accountIds = [...new Set(entry.lines.map((line) => line.accountId))].sort();
     const accounts = await client.query<{ account_id: string; type: string }>(
       `SELECT account_id, type FROM ledger_accounts
@@ -262,6 +285,10 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     );
     if (tenantId && accounts.rowCount !== accountIds.length) {
       throw new DomainNotFoundError('One or more ledger accounts are not available to this tenant');
+    }
+    if (walletPayment?.holdOrderId) {
+      const replay = await this.captureOrderPayment(client, entry, walletPayment);
+      if (replay) return replay;
     }
     await this.ensureWalletBalancesNonNegative(client, entry, new Map(accounts.rows.map((account) => [account.account_id, account.type])));
     await client.query(
@@ -278,6 +305,29 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
       );
     }
     await this.updateAccountBalances(client, entry);
+    return entry;
+  }
+
+  private async captureOrderPayment(client: PoolClient, entry: JournalEntry, payment: WalletPaymentAuthorization): Promise<JournalEntry | undefined> {
+    const debit = entry.lines.find((line) => line.accountId === payment.accountId && line.side === 'CREDIT');
+    if (!debit) throw new DomainValidationError('Wallet payment must debit the wallet balance', 'INVALID_JOURNAL_ENTRY');
+    const fields = [payment.holdOrderId, payment.accountId, debit.amount.currency, debit.amount.minorUnits.toString(), entry.id];
+    const captured = await client.query(
+      `UPDATE wallet_payment_holds SET state = '${WalletPaymentHoldState.POSTED}', journal_entry_id = $5
+        WHERE order_id = $1 AND account_id = $2 AND currency = $3
+          AND amount_minor_units = $4 AND state = '${WalletPaymentHoldState.AUTHORIZED}'`,
+      fields,
+    );
+    if (captured.rowCount) return;
+    // A worker can resume after the posting's idempotency record expires.
+    const replay = await client.query<EntryRow>(
+      `${ENTRY_SELECT} JOIN wallet_payment_holds hold ON hold.journal_entry_id = entry.entry_id
+        WHERE hold.order_id = $1 AND hold.account_id = $2 AND hold.currency = $3
+          AND hold.amount_minor_units = $4 AND hold.journal_entry_id = $5 AND hold.state = '${WalletPaymentHoldState.POSTED}'`,
+      fields,
+    );
+    if (replay.rows[0]) return this.toDomain(replay.rows[0]);
+    throw new DomainConflictError('Wallet payment hold is unavailable', 'WALLET_HOLD_UNAVAILABLE');
   }
 
   private async ensureWalletBalancesNonNegative(client: PoolClient, entry: JournalEntry, accountTypes: Map<string, string>): Promise<void> {
@@ -296,15 +346,20 @@ export class PostgresLedgerEntryRepository implements LedgerEntryRepositoryPort 
     if (!walletAccounts.size) return;
 
     for (const delta of [...deltas.values()].filter((item) => walletAccounts.has(item.accountId))) {
-      const result = await client.query<{ balance_minor_units: string | null }>(
-        `SELECT balance_minor_units::text AS balance_minor_units FROM ledger_account_balances
-          WHERE account_id = $1 AND currency = $2`, [delta.accountId, delta.currency],
-      );
       const normalSign = ['ASSET', 'EXPENSE'].includes(accountTypes.get(delta.accountId) ?? '') ? 1n : -1n;
-      const current = BigInt(result.rows[0]?.balance_minor_units ?? '0');
-      if (current + delta.debitMinusCredit * normalSign < 0n) {
-        throw new DomainConflictError('Wallet balance is insufficient for this posting', 'INSUFFICIENT_WALLET_BALANCE');
-      }
+      await this.ensureWalletFunds(client, delta.accountId, delta.currency, delta.debitMinusCredit * normalSign);
+    }
+  }
+
+  private async ensureWalletFunds(client: PoolClient, accountId: string, currency: string, delta: bigint): Promise<void> {
+    const result = await client.query<{ balance_minor_units: string; held_minor_units: string }>(
+      `SELECT balance.balance_minor_units::text AS balance_minor_units, (${AUTHORIZED_HOLD_TOTAL})::text AS held_minor_units
+         FROM ledger_account_balances balance WHERE balance.account_id = $1 AND balance.currency = $2`,
+      [accountId, currency],
+    );
+    const row = result.rows[0];
+    if (BigInt(row?.balance_minor_units ?? '0') - BigInt(row?.held_minor_units ?? '0') + delta < 0n) {
+      throw new DomainConflictError('Wallet balance is insufficient for this posting', 'INSUFFICIENT_WALLET_BALANCE');
     }
   }
 

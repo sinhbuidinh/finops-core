@@ -1,3 +1,4 @@
+import { TenantQuotaModule } from '../tenant-quota/tenant-quota.module.js';
 import { Module } from '@nestjs/common';
 import { InventoryModule } from '../inventory/inventory.module.js';
 import { LedgerModule } from '../ledger/ledger.module.js';
@@ -13,7 +14,7 @@ import { IdempotencyModule } from '../../shared/infrastructure/idempotency/idemp
 import { OrdersController } from './orders.controller.js';
 
 @Module({
-  imports: [DatabaseModule, InventoryModule, LedgerModule, IdempotencyModule],
+  imports: [TenantQuotaModule, DatabaseModule, InventoryModule, LedgerModule, IdempotencyModule],
   controllers: [OrdersController],
   providers: [
     LedgerPostingAdapter,

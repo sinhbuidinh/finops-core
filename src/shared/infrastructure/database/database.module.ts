@@ -1,5 +1,6 @@
 import {
   Global,
+  Inject,
   Injectable,
   Module,
   type OnModuleDestroy,
@@ -8,7 +9,7 @@ import { Pool } from 'pg';
 
 export const POSTGRES_POOL = Symbol('POSTGRES_POOL');
 
-const pool = new Pool({
+const createPool = () => new Pool({
   connectionString: process.env.DATABASE_URL,
   host: process.env.DB_HOST ?? 'localhost',
   port: Number(process.env.DB_PORT ?? 5432),
@@ -22,14 +23,16 @@ const pool = new Pool({
 
 @Injectable()
 class PoolLifecycle implements OnModuleDestroy {
+  constructor(@Inject(POSTGRES_POOL) private readonly pool: Pool) {}
+
   onModuleDestroy(): Promise<void> {
-    return pool.end();
+    return this.pool.end();
   }
 }
 
 @Global()
 @Module({
-  providers: [PoolLifecycle, { provide: POSTGRES_POOL, useValue: pool }],
+  providers: [PoolLifecycle, { provide: POSTGRES_POOL, useFactory: createPool }],
   exports: [POSTGRES_POOL],
 })
 export class DatabaseModule {}

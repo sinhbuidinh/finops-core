@@ -1,3 +1,4 @@
+import { QuotaGuard, RequireQuota } from '../tenant-quota/presentation/quota.guard.js';
 import {
   BadRequestException,
   ForbiddenException,
@@ -22,7 +23,8 @@ import { LedgerService } from './ledger.service.js';
 import type { Request } from 'express';
 
 @Controller('ledger')
-@UseGuards(TenantAuthGuard)
+@UseGuards(TenantAuthGuard, QuotaGuard)
+@RequireQuota()
 export class LedgerController {
   constructor(private readonly ledger: LedgerService) {}
 

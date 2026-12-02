@@ -17,8 +17,8 @@ function setup() {
     complete: vi.fn().mockResolvedValue(undefined),
     release: vi.fn().mockResolvedValue(undefined),
   };
-  const ledger = { requireWalletOwner: vi.fn().mockResolvedValue({}) };
-  return { service: new FulfillmentSagaService(pool as never, idempotency as never, ledger as never), pool, client, clientQuery, release, idempotency };
+  const ledger = { requireWalletOwner: vi.fn().mockResolvedValue({ walletId: 'wallet-1', ledgerAccountId: 'account-1' }), authorizeOrderPayment: vi.fn() };
+  return { service: new FulfillmentSagaService(pool as never, idempotency as never, ledger as never, { checkOrder: vi.fn() } as never, { consumeOrder: vi.fn() } as never), pool, client, clientQuery, release, idempotency, ledger };
 }
 
 describe('FulfillmentSagaService', () => {
@@ -36,14 +36,18 @@ describe('FulfillmentSagaService', () => {
     expect(idempotency.acquire).not.toHaveBeenCalled();
   });
 
-  it('persists an order and saga job, then caches the accepted response', async () => {
-    const { service, client, clientQuery, release, idempotency } = setup();
+  it('persists an order, payment hold, job and accepted response in one transaction', async () => {
+    const { service, client, clientQuery, release, idempotency, ledger } = setup();
     const result = await service.createOrder(payload, 'key', 'actor-1');
     expect(result).toMatchObject({ tenantId: 'tenant-1', state: OrderState.APPROVED });
     expect(clientQuery.mock.calls.map(([sql]) => sql)).toEqual(expect.arrayContaining(['BEGIN', 'COMMIT']));
     expect(clientQuery).toHaveBeenCalledTimes(4);
+    expect(ledger.authorizeOrderPayment).toHaveBeenCalledWith(client, expect.objectContaining({
+      orderId: expect.any(String), accountId: 'account-1', amount: payload.payment.amount,
+    }));
+    expect(ledger.authorizeOrderPayment.mock.invocationCallOrder[0]).toBeLessThan(clientQuery.mock.invocationCallOrder[2]!);
     expect(release).toHaveBeenCalledOnce();
-    expect(idempotency.complete).toHaveBeenCalledWith(expect.objectContaining({ scope: 'orders:create', key: 'key' }), 'owner-1', 202, result, undefined, client);
+    expect(idempotency.complete).toHaveBeenCalledWith(expect.objectContaining({ scope: 'orders:create:tenant:tenant-1', key: 'key' }), 'owner-1', 202, result, undefined, client);
     expect(idempotency.complete.mock.invocationCallOrder[0]).toBeLessThan(clientQuery.mock.invocationCallOrder[3]!);
   });
 
@@ -88,14 +92,14 @@ describe('FulfillmentSagaService', () => {
   });
 
   it('cancels an approved order and marks its pending job failed', async () => {
-    const { service, clientQuery, release, idempotency } = setup();
+    const { service, client, clientQuery, release, idempotency } = setup();
     clientQuery.mockImplementation(async (sql: string) => sql.includes('SELECT id, state, saga_id')
       ? { rows: [{ id: 'order-1', state: OrderState.APPROVED, saga_id: 'saga-1' }] }
       : { rows: [], rowCount: 1 });
     await expect(service.cancelOrder('tenant-1', 'order-1', 'cancel-key')).resolves.toEqual({ id: 'order-1', state: OrderState.CANCELLED });
     expect(clientQuery).toHaveBeenCalledWith('COMMIT');
     expect(release).toHaveBeenCalledOnce();
-    expect(idempotency.complete).toHaveBeenCalledWith(expect.objectContaining({ key: 'cancel-key' }), 'owner-1', 200, { id: 'order-1', state: OrderState.CANCELLED });
+    expect(idempotency.complete).toHaveBeenCalledWith(expect.objectContaining({ key: 'cancel-key' }), 'owner-1', 200, { id: 'order-1', state: OrderState.CANCELLED }, undefined, client);
   });
 
   it('rejects invalid, missing, and non-approved cancellations and releases the claim', async () => {

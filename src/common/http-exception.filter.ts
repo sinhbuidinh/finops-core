@@ -56,6 +56,8 @@ export class HttpExceptionFilter implements ExceptionFilter {
     response.status(status).json({
       statusCode: status,
       message,
+      ...(exceptionResponse && typeof exceptionResponse === 'object' &&
+        'code' in exceptionResponse && typeof exceptionResponse.code === 'string' && { code: exceptionResponse.code }),
       ...(correlationId && { correlationId }),
     });
   }

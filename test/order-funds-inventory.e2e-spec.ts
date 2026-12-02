@@ -6,6 +6,11 @@ import { join } from 'node:path';
 import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { Pool } from 'pg';
+import { HttpExceptionFilter } from '../src/common/http-exception.filter.js';
+import { SagaJobState } from '../src/modules/fulfillment-saga/application/saga-job-state.js';
+import { OrderState } from '../src/modules/fulfillment-saga/domain/order-state-machine.js';
+import { WalletPaymentHoldState } from '../src/modules/ledger/domain/wallet-payment-hold-state.js';
+import type { LedgerPostingAdapter } from '../src/modules/fulfillment-saga/infrastructure/ledger-posting.adapter.js';
 import { USER_ROLE } from '../src/shared/infrastructure/tenant/user-role.js';
 import type { IdempotencyStore } from '../src/shared/infrastructure/idempotency/idempotency-store.js';
 import { describeWithTestDatabase, testDatabaseUrl } from './helpers/test-database.js';
@@ -14,6 +19,7 @@ const tenantId = `order-flow-${randomUUID()}`;
 const testUserId = randomUUID();
 const tenantToken = createTenantToken(tenantId, testUserId);
 const otherUserId = randomUUID();
+const superAdminId = randomUUID();
 
 describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
   let app: INestApplication<App>;
@@ -22,11 +28,11 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
   let schema: string;
   let worker: { runOnce(): Promise<void> };
   let idempotency: IdempotencyStore;
+  let ledgerPosting: LedgerPostingAdapter;
 
   beforeAll(async () => {
     process.env.AUTH_JWT_SECRET = testJwtSecret;
     process.env.SAGA_MAX_ATTEMPTS = '1';
-    process.env.SAGA_POLL_INTERVAL_MS = '60000';
 
     schema = `order_flow_${randomUUID().replaceAll('-', '')}`;
     adminPool = new Pool({ connectionString: testDatabaseUrl });
@@ -43,24 +49,40 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
 
     // AppModule reads the database connection string when its database module loads.
     process.env.DATABASE_URL = scopedUrl.toString();
-    const [{ AppModule }, { AuthUserRepository }, { FulfillmentSagaWorker }, { IdempotencyStore }] = await Promise.all([
+    const [{ AppModule }, { AuthUserRepository }, { FulfillmentSagaWorker }, { IdempotencyStore }, { LedgerPostingAdapter }] = await Promise.all([
       import('../src/app.module.js'),
       import('../src/shared/infrastructure/tenant/auth-user.repository.js'),
       import('../src/modules/fulfillment-saga/infrastructure/fulfillment-saga.worker.js'),
       import('../src/shared/infrastructure/idempotency/idempotency-store.js'),
+      import('../src/modules/fulfillment-saga/infrastructure/ledger-posting.adapter.js'),
     ]);
     const moduleFixture: TestingModule = await Test.createTestingModule({ imports: [AppModule] })
       .overrideProvider(AuthUserRepository)
-      .useValue({ findById: async (id: string) => (id === testUserId || id === otherUserId) ? {
+      .useValue({ findById: async (id: string) => id === superAdminId ? {
+        id, username: id, passwordHash: '', role: USER_ROLE.SUPER_ADMIN, tenantRoles: [], active: true,
+      } : (id === testUserId || id === otherUserId) ? {
         id, username: id, passwordHash: '', role: null,
         tenantRoles: [{ tenantId, role: USER_ROLE.FINANCE_MANAGER }], active: true,
       } : undefined })
       .compile();
     app = moduleFixture.createNestApplication();
-    await app.init();
-    worker = app.get(FulfillmentSagaWorker);
+    app.useGlobalFilters(new HttpExceptionFilter());
+    const sagaWorker = app.get(FulfillmentSagaWorker);
+    // Drive the real worker explicitly so asynchronous polling cannot skip a checkpoint.
+    const startPolling = vi.spyOn(sagaWorker, 'onModuleInit').mockImplementation(() => undefined);
+    try {
+      await app.init();
+    } finally {
+      startPolling.mockRestore();
+    }
+    worker = sagaWorker;
     idempotency = app.get(IdempotencyStore);
+    ledgerPosting = app.get(LedgerPostingAdapter);
   }, 30_000);
+
+  beforeEach(async () => {
+    await migrationPool.query('DELETE FROM quota_rate_windows WHERE bucket = $1', [`tenant:${tenantId}`]);
+  });
 
   afterAll(async () => {
     await app?.close();
@@ -69,45 +91,139 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     await adminPool?.end();
   });
 
-  it('fails an order with insufficient wallet funds and leaves inventory available', async () => {
+  it('rejects an order with insufficient available funds before inventory reservation', async () => {
     const walletId = await createWallet();
     const itemId = `sku-${randomUUID()}`;
     await createItem(itemId, 4);
 
-    const order = await createOrder(itemId, walletId, 2, '1000');
-    await worker.runOnce();
-
-    await expectOrderState(order.id, 'FAILED');
+    const body = orderBody(itemId, walletId, 2, '1000');
+    await request(app.getHttpServer()).post('/orders').set(authHeaders()).set('Idempotency-Key', randomUUID())
+      .send(body).expect(409)
+      .expect(({ body }) => expect(body.code).toBe('INSUFFICIENT_WALLET_BALANCE'));
+    const orders = await migrationPool.query("SELECT id FROM fulfillment_orders WHERE payload->'payment'->>'id' = $1", [body.payment.id]);
+    expect(orders.rows).toEqual([]);
+    await expectNoJournalEntry(body.payment.id);
     await expectInventory(itemId, { availableQty: 4, reservedQty: 0 });
     await expectWalletBalance(walletId, '0');
   });
 
-  it('fails when funds are sufficient but inventory is not, without charging the wallet', async () => {
+  it('keeps an authorization during a retry and releases it after terminal inventory failure', async () => {
     const walletId = await createWallet();
     const itemId = `sku-${randomUUID()}`;
     await fundWallet(walletId, '2000');
     await createItem(itemId, 1);
 
     const order = await createOrder(itemId, walletId, 2, '500');
-    await worker.runOnce();
+    await expectPaymentHold(order.id, WalletPaymentHoldState.AUTHORIZED, '500');
+    await expectWalletBalance(walletId, '2000', '1500', '500');
 
-    await expectOrderState(order.id, 'FAILED');
+    vi.stubEnv('SAGA_MAX_ATTEMPTS', '2');
+    try {
+      await worker.runOnce();
+      await expectPaymentHold(order.id, WalletPaymentHoldState.AUTHORIZED, '500');
+      await expectWalletBalance(walletId, '2000', '1500', '500');
+      const retry = await migrationPool.query(
+        "UPDATE fulfillment_saga_jobs SET available_at = now() WHERE order_id = $1 RETURNING state, attempts", [order.id],
+      );
+      expect(retry.rows).toEqual([{ state: SagaJobState.PENDING, attempts: 1 }]);
+      await worker.runOnce();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+
+    await expectOrderState(order.id, OrderState.FAILED);
+    await expectPaymentHold(order.id, WalletPaymentHoldState.RELEASED, '500');
+    await expectNoJournalEntry(order.paymentId);
     await expectInventory(itemId, { availableQty: 1, reservedQty: 0 });
     await expectWalletBalance(walletId, '2000');
   });
 
-  it('confirms the order and settles funds when both wallet and inventory are sufficient', async () => {
+  it('captures an authorization once and restores the posted balance through a journal reversal', async () => {
     const walletId = await createWallet();
     const itemId = `sku-${randomUUID()}`;
     await fundWallet(walletId, '2000');
     await createItem(itemId, 3);
 
     const order = await createOrder(itemId, walletId, 2, '500');
+    await expectPaymentHold(order.id, WalletPaymentHoldState.AUTHORIZED, '500');
+    await expectNoJournalEntry(order.paymentId);
+    await expectWalletBalance(walletId, '2000', '1500', '500');
     await worker.runOnce();
 
-    await expectOrderState(order.id, 'CONFIRMED');
+    await expectOrderState(order.id, OrderState.CONFIRMED);
+    await expectPaymentHold(order.id, WalletPaymentHoldState.POSTED, '500', order.paymentId);
     await expectInventory(itemId, { availableQty: 1, reservedQty: 2 });
     await expectWalletBalance(walletId, '1500');
+
+    const reversalEntryId = `${order.paymentId}-reversal`;
+    const reverse = () => request(app.getHttpServer()).post(`/ledger/entries/${order.paymentId}/reversals`)
+      .set(authHeaders()).set('Idempotency-Key', reversalEntryId).send({ reversalEntryId });
+    const reversal = await reverse().expect(201).expect(({ body }) => {
+      expect(body).toMatchObject({ id: reversalEntryId, reversalOfEntryId: order.paymentId });
+    });
+    await reverse().expect(201, reversal.body);
+    await expectPaymentHold(order.id, WalletPaymentHoldState.POSTED, '500', order.paymentId);
+    await expectWalletBalance(walletId, '2000');
+  });
+
+  it('admits only one competing order, then releases its hold on cancellation', async () => {
+    const walletId = await createWallet();
+    const itemId = `sku-${randomUUID()}`;
+    await fundWallet(walletId, '1000');
+    await createItem(itemId, 3);
+    const submit = () => request(app.getHttpServer()).post('/orders').set(authHeaders())
+      .set('Idempotency-Key', randomUUID()).send(orderBody(itemId, walletId, 1, '700'));
+    const results = await Promise.all([submit(), submit()]);
+    expect(results.map((result) => result.status).sort()).toEqual([202, 409]);
+    const accepted = results.find((result) => result.status === 202)!;
+    expect(results.find((result) => result.status === 409)?.body.code).toBe('INSUFFICIENT_WALLET_BALANCE');
+    await expectPaymentHold(accepted.body.id, WalletPaymentHoldState.AUTHORIZED, '700');
+    await expectWalletBalance(walletId, '1000', '300', '700');
+    const cancelKey = randomUUID();
+    const cancel = () => request(app.getHttpServer()).post(`/orders/${accepted.body.id}/cancel`)
+      .set(authHeaders()).set('Idempotency-Key', cancelKey);
+    const cancelled = { id: accepted.body.id, state: OrderState.CANCELLED };
+    await cancel().expect(200, cancelled);
+    await cancel().expect(200, cancelled);
+    await expectOrderState(accepted.body.id, OrderState.CANCELLED);
+    await expectPaymentHold(accepted.body.id, WalletPaymentHoldState.RELEASED, '700');
+    await expectInventory(itemId, { availableQty: 3, reservedQty: 0 });
+    await expectWalletBalance(walletId, '1000');
+  });
+
+  it('recovers a lost capture response after the posting idempotency record expires', async () => {
+    const walletId = await createWallet();
+    const itemId = `sku-${randomUUID()}`;
+    await fundWallet(walletId, '2000');
+    await createItem(itemId, 3);
+    const order = await createOrder(itemId, walletId, 2, '500');
+    const postPayment = ledgerPosting.postWalletPayment.bind(ledgerPosting);
+    const responseLost = vi.spyOn(ledgerPosting, 'postWalletPayment').mockImplementationOnce(async (...args) => {
+      await postPayment(...args);
+      throw new Error('Payment response lost after commit');
+    });
+
+    vi.stubEnv('SAGA_MAX_ATTEMPTS', '2');
+    try {
+      await worker.runOnce();
+      await expectPaymentHold(order.id, WalletPaymentHoldState.POSTED, '500', order.paymentId);
+      await expectWalletBalance(walletId, '1500');
+
+      const expired = await migrationPool.query(
+        "UPDATE idempotency_keys SET expires_at = now() WHERE scope = $1 AND key = $2 AND state = 'COMPLETED'",
+        [`ledger:post:tenant:${tenantId}`, order.sagaId],
+      );
+      expect(expired.rowCount).toBe(1);
+      await migrationPool.query('UPDATE fulfillment_saga_jobs SET available_at = now() WHERE order_id = $1', [order.id]);
+
+      await expectOrderState(order.id, OrderState.CONFIRMED);
+      await expectPaymentHold(order.id, WalletPaymentHoldState.POSTED, '500', order.paymentId);
+      await expectWalletBalance(walletId, '1500');
+      await expectInventory(itemId, { availableQty: 1, reservedQty: 2 });
+    } finally {
+      responseLost.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('rejects an order from a same-tenant non-owner and ignores a supplied actor ID', async () => {
@@ -147,13 +263,16 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
       await submit().expect(500);
       expect((await persistedOrders()).rows).toEqual([]);
       expect((await persistedJobs()).rows).toEqual([]);
+      await expectWalletBalance(walletId, '2000');
 
       const accepted = await submit().expect(202);
       const replay = await submit().expect(202);
       expect(replay.body).toEqual(accepted.body);
       expect((await persistedOrders()).rows).toEqual([{ id: accepted.body.id }]);
       expect((await persistedJobs()).rows).toEqual([{ order_id: accepted.body.id }]);
-      await expectOrderState(accepted.body.id, 'CONFIRMED');
+      await expectPaymentHold(accepted.body.id, WalletPaymentHoldState.AUTHORIZED, '500');
+      await expectWalletBalance(walletId, '2000', '1500', '500');
+      await expectOrderState(accepted.body.id, OrderState.CONFIRMED);
       await expectWalletBalance(walletId, '1500');
     } finally {
       complete.mockRestore();
@@ -168,9 +287,54 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     const order = await createOrder(itemId, walletId, 2, '500');
     await migrationPool.query('DELETE FROM wallet_owners WHERE wallet_id = $1 AND user_id = $2', [walletId, testUserId]);
 
-    await expectOrderState(order.id, 'FAILED');
+    await expectOrderState(order.id, OrderState.FAILED);
+    await expectPaymentHold(order.id, WalletPaymentHoldState.RELEASED, '500');
+    await expectNoJournalEntry(order.paymentId);
     await expectInventory(itemId, { availableQty: 3, reservedQty: 0 });
     await expectWalletBalance(walletId, '2000');
+  });
+
+  it('applies plan limits and preserves order replays after monthly exhaustion', async () => {
+    const platformHeaders = { Authorization: `Bearer ${createTenantToken(tenantId, superAdminId)}` };
+    const adminPath = `/admin/tenants/${tenantId}/plan`;
+    const newTenant = `tenant-${randomUUID()}`;
+    await request(app.getHttpServer()).post('/admin/tenants').send({ id: newTenant }).expect(401);
+    await request(app.getHttpServer()).post('/admin/tenants').set(platformHeaders).send({ id: newTenant })
+      .expect(201, { id: newTenant, plan: 'STARTER' });
+    await request(app.getHttpServer()).post('/admin/tenants').set(platformHeaders).send({ id: newTenant }).expect(409);
+    await request(app.getHttpServer()).patch(adminPath).set(authHeaders()).send({ plan: 'GROWTH' }).expect(403);
+    await request(app.getHttpServer()).patch(adminPath).set(platformHeaders).send({ plan: 'UNKNOWN' }).expect(400);
+    await request(app.getHttpServer()).patch('/admin/tenants/absent/plan').set(platformHeaders).send({ plan: 'GROWTH' }).expect(404);
+
+    const walletId = await createWallet();
+    const itemId = `sku-${randomUUID()}`;
+    await createItem(itemId, 3);
+    const body = orderBody(itemId, walletId, 1, '500');
+    await fundWallet(walletId, '2000');
+    const submit = (key: string, order = body) => request(app.getHttpServer()).post('/orders')
+      .set(authHeaders()).set('Idempotency-Key', key).send(order);
+    await submit(randomUUID(), orderBody(itemId, walletId, 1, '1000001')).expect(422)
+      .expect(({ body }) => expect(body.code).toBe('ORDER_AMOUNT_EXCEEDED'));
+
+    await migrationPool.query(`INSERT INTO tenant_monthly_order_usage (tenant_id, period, used)
+      VALUES ($1, date_trunc('month', now() AT TIME ZONE 'UTC')::date, 99)
+      ON CONFLICT (tenant_id, period) DO UPDATE SET used = EXCLUDED.used`, [tenantId]);
+    const key = randomUUID();
+    const accepted = await submit(key).expect(202);
+    await submit(randomUUID()).expect(422)
+      .expect(({ body }) => expect(body.code).toBe('MONTHLY_ORDER_QUOTA_EXCEEDED'));
+    await submit(key).expect(202, accepted.body);
+    await request(app.getHttpServer()).patch(adminPath).set(platformHeaders).send({ plan: 'GROWTH' })
+      .expect(200, { id: tenantId, plan: 'GROWTH' });
+    await submit(randomUUID()).expect(202);
+
+    // Preload the current window so this assertion is independent of suite traffic.
+    await migrationPool.query(`INSERT INTO quota_rate_windows (bucket, minute, used)
+      VALUES ($1, floor(extract(epoch FROM now()) / 60), 300)
+      ON CONFLICT (bucket) DO UPDATE SET minute = EXCLUDED.minute, used = EXCLUDED.used`, [`tenant:${tenantId}`]);
+    await request(app.getHttpServer()).get(`/ledger/wallets/${walletId}/balance`).set(authHeaders())
+      .expect(429).expect('Retry-After', /^\d+$/)
+      .expect(({ body }) => expect(body.code).toBe('RATE_LIMIT_EXCEEDED'));
   });
 
   function authHeaders(token = tenantToken) {
@@ -204,10 +368,11 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     await request(app.getHttpServer()).post('/inventory/items').set(authHeaders()).send({ id: itemId, totalQty }).expect(201);
   }
 
-  async function createOrder(itemId: string, walletId: string, quantity: number, amount: string): Promise<{ id: string }> {
+  async function createOrder(itemId: string, walletId: string, quantity: number, amount: string): Promise<{ id: string; sagaId: string; paymentId: string }> {
+    const body = orderBody(itemId, walletId, quantity, amount);
     const response = await request(app.getHttpServer()).post('/orders').set(authHeaders()).set('Idempotency-Key', `order-${randomUUID()}`)
-      .send(orderBody(itemId, walletId, quantity, amount)).expect(202);
-    return response.body as { id: string };
+      .send(body).expect(202);
+    return { id: response.body.id as string, sagaId: response.body.sagaId as string, paymentId: body.payment.id };
   }
 
   function orderBody(itemId: string, walletId: string, quantity: number, amount: string) {
@@ -220,7 +385,7 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     };
   }
 
-  async function expectOrderState(orderId: string, state: string): Promise<void> {
+  async function expectOrderState(orderId: string, state: OrderState): Promise<void> {
     for (let attempt = 0; attempt < 100; attempt += 1) {
       await worker.runOnce();
       const response = await request(app.getHttpServer()).get(`/orders/${orderId}`).set(authHeaders()).expect(200);
@@ -234,9 +399,21 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     await request(app.getHttpServer()).get(`/inventory/items/${itemId}`).set(authHeaders()).expect(200).expect(({ body }) => expect(body).toMatchObject(expected));
   }
 
-  async function expectWalletBalance(walletId: string, balanceMinorUnits: string): Promise<void> {
+  async function expectPaymentHold(orderId: string, state: WalletPaymentHoldState, amount: string, journalEntryId: string | null = null): Promise<void> {
+    const result = await migrationPool.query(
+      'SELECT state, amount_minor_units::text, currency, journal_entry_id FROM wallet_payment_holds WHERE order_id = $1', [orderId],
+    );
+    expect(result.rows).toEqual([{ state, amount_minor_units: amount, currency: 'USD', journal_entry_id: journalEntryId }]);
+  }
+
+  async function expectNoJournalEntry(entryId: string): Promise<void> {
+    const result = await migrationPool.query('SELECT entry_id FROM journal_entries WHERE entry_id = $1', [entryId]);
+    expect(result.rows).toEqual([]);
+  }
+
+  async function expectWalletBalance(walletId: string, balanceMinorUnits: string, availableMinorUnits = balanceMinorUnits, pendingOutgoingMinorUnits = '0'): Promise<void> {
     await request(app.getHttpServer()).get(`/ledger/wallets/${walletId}/balance`).set(authHeaders()).expect(200).expect(({ body }) => {
-      expect(body).toMatchObject([{ balanceMinorUnits }]);
+      expect(body).toMatchObject([{ balanceMinorUnits, postedMinorUnits: balanceMinorUnits, availableMinorUnits, pendingOutgoingMinorUnits }]);
       if (balanceMinorUnits !== '0') expect(body).toMatchObject([{ currency: 'USD' }]);
     });
   }

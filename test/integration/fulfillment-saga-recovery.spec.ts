@@ -39,6 +39,7 @@ describeWithTestDatabase('fulfillment saga PostgreSQL recovery', () => {
       '013_tenant_wallet_ledger.sql', '014_wallet_uuid_ids.sql', '015_ledger_account_uuid_and_nonnegative_balances.sql',
       '016_wallet_ownership.sql', '017_journal_business_references.sql', '018_validate_journal_references.sql',
       '019_platform_ledger_account_scope.sql', '020_tenant_ledger_idempotency.sql',
+      '022_wallet_payment_holds.sql',
     ]) {
       await pool.query(readFileSync(join(process.cwd(), 'src/shared/infrastructure/database/migrations', migration), 'utf8'));
     }

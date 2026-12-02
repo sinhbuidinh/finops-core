@@ -1,3 +1,4 @@
+import { QuotaGuard, RequireQuota } from '../tenant-quota/presentation/quota.guard.js';
 import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Post, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
 import { FulfillmentSagaService } from './fulfillment-saga.service.js';
@@ -6,7 +7,8 @@ import { CurrentTenantId } from '../../shared/infrastructure/tenant/current-tena
 import { TenantAuthGuard } from '../../shared/infrastructure/tenant/tenant-auth.guard.js';
 
 @Controller('orders')
-@UseGuards(TenantAuthGuard)
+@UseGuards(TenantAuthGuard, QuotaGuard)
+@RequireQuota()
 export class OrdersController {
   constructor(private readonly orders: FulfillmentSagaService) {}
 

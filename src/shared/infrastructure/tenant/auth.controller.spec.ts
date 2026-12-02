@@ -1,3 +1,4 @@
+import { QuotaGuard } from '../../../modules/tenant-quota/presentation/quota.guard.js';
 import { Test } from '@nestjs/testing';
 import type { INestApplication } from '@nestjs/common';
 import request from 'supertest';
@@ -29,7 +30,8 @@ describe('AuthController (HTTP)', () => {
         { provide: TenantAuthGuard, useValue: { authenticate: vi.fn() } },
       ],
     }).overrideGuard(SuperAdminGuard).useValue({ canActivate: () => true })
-      .overrideGuard(TenantAdminGuard).useValue({ canActivate: () => true });
+      .overrideGuard(TenantAdminGuard).useValue({ canActivate: () => true })
+      .overrideGuard(QuotaGuard).useValue({ canActivate: () => true });
     const module = await builder.compile();
     app = module.createNestApplication();
     await app.init();

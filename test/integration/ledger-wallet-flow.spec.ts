@@ -25,10 +25,12 @@ describeWithTestDatabase('ledger wallet funding integration', () => {
     await adminPool.query(`CREATE SCHEMA ${schema}`);
     pool = new Pool({ connectionString: testDatabaseUrl, options: `-c search_path=${schema}` });
     for (const migration of [
-      '001_reliability_tables.sql', '002_ledger.sql', '009_auth_users.sql', '010_tenant_user_roles.sql',
+      '001_reliability_tables.sql', '002_ledger.sql', '004_fulfillment_saga.sql', '005_fulfillment_orders.sql',
+      '009_auth_users.sql', '010_tenant_user_roles.sql',
       '012_ledger_account_balances.sql', '013_tenant_wallet_ledger.sql', '014_wallet_uuid_ids.sql',
       '015_ledger_account_uuid_and_nonnegative_balances.sql', '016_wallet_ownership.sql',
       '017_journal_business_references.sql', '018_validate_journal_references.sql', '019_platform_ledger_account_scope.sql', '020_tenant_ledger_idempotency.sql',
+      '022_wallet_payment_holds.sql',
     ]) {
       const sql = readFileSync(join(process.cwd(), 'src/shared/infrastructure/database/migrations', migration), 'utf8');
       await pool.query(sql);
@@ -75,6 +77,9 @@ describeWithTestDatabase('ledger wallet funding integration', () => {
       accountType: 'ASSET',
       currency: 'USD',
       balanceMinorUnits: '7500',
+      postedMinorUnits: '7500',
+      availableMinorUnits: '7500',
+      pendingOutgoingMinorUnits: '0',
     }]);
     await expect(controller.getBalance('tenant-wallet-it', fundingAccountId, financeRequest)).resolves.toMatchObject([{ balanceMinorUnits: '-7500', currency: 'USD' }]);
     await expect(controller.getBalance('tenant-other', walletAccountId, financeRequest)).rejects.toThrow();

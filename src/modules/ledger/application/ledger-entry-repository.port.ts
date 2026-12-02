@@ -11,6 +11,7 @@ export interface LedgerEntryRepositoryPort {
 }
 
 export interface WalletPaymentAuthorization {
+  readonly holdOrderId?: string;
   readonly walletId: string;
   readonly accountId: string;
   readonly actorUserId?: string;

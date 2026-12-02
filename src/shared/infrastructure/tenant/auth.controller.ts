@@ -1,3 +1,4 @@
+import { QuotaGuard, RequireQuota } from '../../../modules/tenant-quota/presentation/quota.guard.js';
 import { BadRequestException, Body, Controller, Get, Headers, HttpCode, Param, Patch, Post, UnauthorizedException, UseGuards } from '@nestjs/common';
 import { LoginService } from './login.service.js';
 import { UserManagementService } from './user-management.service.js';
@@ -28,7 +29,8 @@ export class AuthController {
   }
 
   @Post('users')
-  @UseGuards(SuperAdminGuard)
+  @UseGuards(SuperAdminGuard, QuotaGuard)
+  @RequireQuota('platform')
   @HttpCode(201)
   createUser(@Body() body: { username?: unknown; password?: unknown; role?: unknown; tenants?: unknown }) {
     if (typeof body?.username !== 'string' || typeof body.password !== 'string' ||
@@ -41,13 +43,15 @@ export class AuthController {
   }
 
   @Get('tenants/:tenantId/users')
-  @UseGuards(TenantAdminGuard)
+  @UseGuards(TenantAdminGuard, QuotaGuard)
+  @RequireQuota()
   listTenantUsers(@Param('tenantId') tenantId: string) {
     return this.userManagement.listTenantUsers(tenantId);
   }
 
   @Patch('tenants/:tenantId/users/:userId')
-  @UseGuards(TenantAdminGuard)
+  @UseGuards(TenantAdminGuard, QuotaGuard)
+  @RequireQuota()
   updateTenantUserRole(@Param('tenantId') tenantId: string, @Param('userId') userId: string, @Body() body: { role?: unknown }) {
     if (typeof body?.role !== 'string') throw new BadRequestException('A tenant role is required');
     return this.userManagement.updateTenantUserRole(userId, tenantId, body.role);

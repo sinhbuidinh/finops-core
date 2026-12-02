@@ -5,6 +5,7 @@ import type { SagaStep } from './saga-step.js';
 export interface FulfillmentContext {
   readonly sagaId: string;
   readonly orderId: string;
+  readonly holdOrderId?: string;
   readonly tenantId: string;
   readonly actorUserId?: string;
   readonly inventoryItemId: string;
@@ -43,6 +44,7 @@ export class SettleLedgerPaymentStep implements SagaStep<FulfillmentContext, str
       tenantId: context.tenantId, actorUserId: context.actorUserId, walletId: context.payment.walletId, entryId: context.payment.id,
       description: context.payment.description, postedAt: context.payment.postedAt,
       amount: context.payment.amount,
+      ...(context.holdOrderId ? { holdOrderId: context.holdOrderId } : {}),
     }, { scope: 'fulfillment:saga:post', key: context.sagaId, fingerprint: context.payment.id });
     context.ledgerEntryId = posted.id;
     return posted.id;

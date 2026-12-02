@@ -7,7 +7,7 @@ import { LedgerService } from '../../ledger/ledger.service.js';
 @Injectable()
 export class LedgerPostingAdapter implements LedgerPostingPort {
   constructor(private readonly ledger: LedgerService) {}
-  postWalletPayment(input: { tenantId: string; actorUserId?: string; walletId: string; entryId: string; description: string; postedAt?: string; amount: { minorUnits: string; currency: string } }, idempotency: LedgerIdempotencyContext): Promise<JournalEntry> {
+  postWalletPayment(input: { tenantId: string; actorUserId?: string; holdOrderId?: string; walletId: string; entryId: string; description: string; postedAt?: string; amount: { minorUnits: string; currency: string } }, idempotency: LedgerIdempotencyContext): Promise<JournalEntry> {
     return this.ledger.postWalletPayment(input, idempotency.key);
   }
   reverse(originalEntryId: string, reversalEntryId: string, tenantId: string, idempotency: LedgerIdempotencyContext): Promise<JournalEntry> {

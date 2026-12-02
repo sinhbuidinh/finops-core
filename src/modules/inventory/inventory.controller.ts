@@ -1,10 +1,12 @@
+import { QuotaGuard, RequireQuota } from '../tenant-quota/presentation/quota.guard.js';
 import { Body, Controller, Get, Param, ParseIntPipe, Post, UseGuards } from '@nestjs/common';
 import { InventoryService } from './inventory.service.js';
 import { CurrentTenantId } from '../../shared/infrastructure/tenant/current-tenant.decorator.js';
 import { TenantAuthGuard } from '../../shared/infrastructure/tenant/tenant-auth.guard.js';
 
 @Controller('inventory')
-@UseGuards(TenantAuthGuard)
+@UseGuards(TenantAuthGuard, QuotaGuard)
+@RequireQuota()
 export class InventoryController {
   constructor(private readonly inventory: InventoryService) {}
 

@@ -104,7 +104,7 @@ describe('PostgresLedgerEntryRepository', () => {
     expect(release).toHaveBeenCalledOnce();
   });
 
-  it('rejects a wallet debit that would make its normal balance negative', async () => {
+  it('rejects a journal posting that would spend funds held for an order', async () => {
     const query = vi.fn(async (sql: string) => {
       if (sql.includes('SELECT account_id, type FROM ledger_accounts')) {
         return { rowCount: 2, rows: [{ account_id: 'wallet', type: 'ASSET' }, { account_id: 'cash', type: 'ASSET' }] };
@@ -112,8 +112,8 @@ describe('PostgresLedgerEntryRepository', () => {
       if (sql.includes('SELECT ledger_account_id FROM wallets')) {
         return { rowCount: 1, rows: [{ ledger_account_id: 'wallet' }] };
       }
-      if (sql.includes('SELECT balance_minor_units::text')) {
-        return { rowCount: 1, rows: [{ balance_minor_units: '25' }] };
+      if (sql.includes('SELECT balance.balance_minor_units::text')) {
+        return { rowCount: 1, rows: [{ balance_minor_units: '40', held_minor_units: '15' }] };
       }
       return { rowCount: 1, rows: [] };
     });
@@ -259,6 +259,7 @@ describe('PostgresLedgerEntryRepository', () => {
     const repository = new PostgresLedgerEntryRepository({ query } as unknown as Pool);
     expect(await repository.getBalance('cash')).toEqual([{
       accountId: 'cash', accountName: 'Cash', accountType: 'ASSET', currency: null, balanceMinorUnits: '0',
+      postedMinorUnits: '0', availableMinorUnits: '0', pendingOutgoingMinorUnits: '0',
     }]);
     await expect(repository.getBalance('missing')).rejects.toThrow(DomainNotFoundError);
   });

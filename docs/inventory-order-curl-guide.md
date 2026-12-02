@@ -160,10 +160,11 @@ curl -i -X POST "$BASE_URL/ledger/wallets" \
   -d '{"name":"Operating wallet"}'
 ```
 
-The user who creates the wallet is its owner. To read a balance, that owner can use the wallet route. The ledger account ID is never needed by the client; finance managers and tenant admins can also read tenant wallets for support:
+Save the response's `walletId` as `WALLET_ID`. The wallet owner, finance managers, and tenant admins can read the wallet balance.
 
 ```sh
-curl -i "$BASE_URL/ledger/wallets/wallet-1001/balance" \
+WALLET_ID='<wallet-id-from-create-response>'
+curl -i "$BASE_URL/ledger/wallets/$WALLET_ID/balance" \
   -H "Authorization: Bearer $TOKEN" \
   -H "X-Tenant-Id: $TENANT_ID"
 ```
@@ -177,12 +178,12 @@ A new wallet starts with a zero balance. This API does not provide a manual wall
 After a confirmed funding event has been processed by the configured integration, check the wallet balance:
 
 ```sh
-curl -i "$BASE_URL/ledger/wallets/wallet-1001/balance" \
+curl -i "$BASE_URL/ledger/wallets/$WALLET_ID/balance" \
   -H "Authorization: Bearer $TOKEN" \
   -H "X-Tenant-Id: $TENANT_ID"
 ```
 
-Only proceed when the balance reflects confirmed funds. Keep the currency consistent with the order payment. A wallet payment reduces this balance; the ledger rejects spending beyond the available balance inside the posting transaction. If funding has not settled or the balance is too low, the asynchronous order can fail during payment settlement after inventory reservation, and the saga releases the reservation.
+Check `availableMinorUnits` for the order currency before submitting. An accepted order reserves the payment amount in `pendingOutgoingMinorUnits` and reduces the available balance immediately. When the payment posts, the hold is consumed and `postedMinorUnits` decreases. Insufficient available funds return HTTP 409 with `INSUFFICIENT_WALLET_BALANCE` before inventory is reserved.
 
 ## 7. Create the order
 
@@ -209,7 +210,7 @@ curl -i -X POST "$BASE_URL/orders" \
 The API responds with `202 Accepted` and an order object containing `id`, `tenantId`, `state`, and `sagaId`. Copy the order ID from the response:
 
 ```sh
-ORDER_ID=<id-from-order-response>
+ORDER_ID='<id-from-order-response>'
 ```
 
 The initial response can say `APPROVED`. A background worker then moves the order through `RESERVING_STOCK` and `SETTLING_PAYMENT` to `CONFIRMED`. Those intermediate states can pass quickly.
@@ -223,12 +224,29 @@ curl -i "$BASE_URL/orders/$ORDER_ID" \
 curl -i "$BASE_URL/inventory/items/$SKU" \
   -H "Authorization: Bearer $TOKEN" \
   -H "X-Tenant-Id: $TENANT_ID"
-curl -i "$BASE_URL/ledger/wallets/wallet-1001/balance" \
+curl -i "$BASE_URL/ledger/wallets/$WALLET_ID/balance" \
   -H "Authorization: Bearer $TOKEN" \
   -H "X-Tenant-Id: $TENANT_ID"
 ```
 
-When confirmed, the inventory response should show `reservedQty` increased by the order quantity and `availableQty` decreased by that amount. With the example funding and payment amounts, the wallet's USD balance should be `9000` minor units. If a later saga step fails after reservation, compensation releases the reservation. The order eventually becomes `FAILED` after retries are exhausted.
+With `10000` USD minor units posted, a `1000` payment, and no other wallet activity, expect these values. Money fields are returned as strings.
+
+| Checkpoint | `postedMinorUnits` and `balanceMinorUnits` | `availableMinorUnits` | `pendingOutgoingMinorUnits` |
+| --- | ---: | ---: | ---: |
+| Before submitting | 10000 | 10000 | 0 |
+| Order accepted and hold active | 10000 | 9000 | 1000 |
+| Order confirmed and payment posted | 9000 | 9000 | 0 |
+| Order cancelled or failed before posting | 10000 | 10000 | 0 |
+
+The worker may post the payment before the first balance read. To check the recorded hold after the worker has run, query the local test database using the order ID.
+
+```sh
+psql "$DATABASE_URL" -c "SELECT state, amount_minor_units, currency, journal_entry_id FROM wallet_payment_holds WHERE order_id = '$ORDER_ID';"
+```
+
+Expect `POSTED` with the payment ID in `journal_entry_id` after confirmation, or `RELEASED` with a null journal ID after cancellation or failure before posting. On confirmation, `reservedQty` should increase by the order quantity and `availableQty` should decrease by the same amount. To verify release on failure, submit a fresh order with sufficient funds and a quantity above current stock, then poll until `FAILED`.
+
+To verify insufficient funds, submit a fresh order with a payment above the available balance and within the tenant's order limit. Use a new idempotency key and payment ID. Expect HTTP 409 with `code: INSUFFICIENT_WALLET_BALANCE` and verify that the wallet and inventory values stay the same.
 
 The order GET response currently includes its state and timestamps, but not the saga's detailed `last_error`. For a failed saga's reason, inspect `fulfillment_saga_jobs.last_error` in PostgreSQL:
 
@@ -248,6 +266,10 @@ curl -i -X POST "$BASE_URL/orders/$ORDER_ID/cancel" \
 ```
 
 Use a unique key for each cancellation request and reuse it only when retrying that same request.
+
+After HTTP 200, expect `CANCELLED` and recheck the wallet against the release row in the table above. Use a newly accepted order for this check.
+
+For repeatable verification against PostgreSQL, run the order wallet and inventory end-to-end suite with the [test database setup](architecture.md#61-running-tests-with-docker-compose).
 
 ## Updates and limits in the current API
 

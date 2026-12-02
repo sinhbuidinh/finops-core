@@ -1,3 +1,5 @@
+import { TenantQuotaModule } from '../src/modules/tenant-quota/tenant-quota.module.js';
+import { PostgresQuotaAdapter } from '../src/modules/tenant-quota/infrastructure/postgres-quota.adapter.js';
 import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
 import { createHmac } from 'node:crypto';
@@ -79,10 +81,12 @@ describe('Orders HTTP (e2e)', () => {
     reservedQuantity = 0;
     process.env.AUTH_JWT_SECRET = testJwtSecret;
     const moduleFixture = await Test.createTestingModule({
-      imports: [TenantModule],
+      imports: [TenantModule, TenantQuotaModule],
       controllers: [OrdersController],
       providers: [{ provide: FulfillmentSagaService, useValue: service }],
     })
+      .overrideProvider(PostgresQuotaAdapter)
+      .useValue({ admitRequest: async () => ({ allowed: true, retryAfter: 1 }) })
       .overrideProvider(AuthUserRepository)
       .useValue({ findById: vi.fn(async (id: string) => ['e2e-user', 'multi-user'].includes(id) ? {
         id, username: id, passwordHash: '', role: null,
