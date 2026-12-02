@@ -44,7 +44,7 @@ describe('Order', () => {
     expect(order.pullDomainEvents()).toEqual([]);
   });
 
-  it.each([OrderState.CONFIRMED, OrderState.CANCELLED, OrderState.FAILED])('%s is terminal', (terminal) => {
+  it.each([OrderState.CONFIRMED, OrderState.CANCELLED, OrderState.FAILED, OrderState.REJECTED])('%s is terminal', (terminal) => {
     expect(OrderStateMachine.canTransition(terminal, OrderState.DRAFT)).toBe(false);
   });
 

@@ -21,4 +21,22 @@ describe('resolveTestDatabaseUrl', () => {
   it('keeps a missing test database URL missing', () => {
     expect(resolveTestDatabaseUrl(undefined, 'postgres')).toBeUndefined();
   });
+
+  it('loads local .env settings if no test database URL was supplied', async () => {
+    vi.stubEnv('INVENTORY_TEST_DATABASE_URL', undefined);
+    vi.doMock('node:fs', () => ({ existsSync: () => true }));
+    const load = vi
+      .spyOn(process, 'loadEnvFile')
+      .mockImplementation(() => undefined);
+    try {
+      vi.resetModules();
+      const { testDatabaseUrl } = await import('./test-database.js');
+      expect(testDatabaseUrl).toBeUndefined();
+      expect(load).toHaveBeenCalledWith('.env');
+    } finally {
+      load.mockRestore();
+      vi.doUnmock('node:fs');
+      vi.unstubAllEnvs();
+    }
+  });
 });

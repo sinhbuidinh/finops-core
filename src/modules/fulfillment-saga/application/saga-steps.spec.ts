@@ -75,7 +75,7 @@ describe('fulfillment saga steps', () => {
     await expect(step.execute({ ...context, reservationId: 'reservation-1' })).resolves.toBe('reservation-1');
     expect(release).toHaveBeenCalledWith('tenant-1', 'reservation-1');
     await expect(step.execute({ ...context, reservationId: undefined })).rejects.toThrow('Inventory reservation is missing');
-    await expect(step.compensate(context, 'unused')).resolves.toBeUndefined();
+    await expect(step.compensate()).resolves.toBeUndefined();
   });
 
   it('requires a ledger entry before reversal and reverses the specified entry', async () => {
@@ -86,6 +86,6 @@ describe('fulfillment saga steps', () => {
     expect(reverse).toHaveBeenCalledWith('entry-2', 'entry-2:reversal', 'tenant-1', {
       scope: 'fulfillment:saga:reverse', key: 'saga-1', fingerprint: 'entry-2',
     });
-    await expect(step.compensate(context, 'unused')).resolves.toBeUndefined();
+    await expect(step.compensate()).resolves.toBeUndefined();
   });
 });

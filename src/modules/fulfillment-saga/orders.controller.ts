@@ -18,10 +18,11 @@ export class OrdersController {
     inventoryItemId: string;
     quantity: number;
     payment: FulfillmentContext['payment'];
+    metadata?: Record<string, boolean>;
   }, @Req() request: Request) {
     if (!request.user) throw new UnauthorizedException();
-    const { inventoryItemId, quantity, payment } = body ?? {};
-    return this.orders.createOrder({ inventoryItemId, quantity, payment, tenantId }, key, request.user.id);
+    const { inventoryItemId, quantity, payment, metadata } = body ?? {};
+    return this.orders.createOrder({ inventoryItemId, quantity, payment, tenantId, ...(metadata === undefined ? {} : { metadata }) }, key, request.user.id);
   }
 
   @Get(':id')

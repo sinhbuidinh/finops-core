@@ -63,7 +63,12 @@ describe('Orders HTTP (e2e)', () => {
         }, compensate: async () => undefined,
       };
       const accepted = { ...order };
-      try { await new FulfillmentSaga([reserve, payment]).execute({}); }
+      try {
+        await new FulfillmentSaga([reserve, payment]).execute({
+          sagaId: order.sagaId, orderId: id, tenantId: input.tenantId, inventoryItemId: 'sku-1',
+          quantity: input.quantity, payment: { id: input.payment.id, walletId: 'wallet-1', description: 'Order payment', amount: { minorUnits: '1', currency: 'USD' } },
+        });
+      }
       catch { order.state = 'FAILED'; }
       if (order.state !== 'FAILED') order.state = 'CONFIRMED';
       return accepted;

@@ -89,7 +89,7 @@ describe('FulfillmentSagaWorker', () => {
 
   it('marks an exhausted saga failed and keeps compensation failures retryable', async () => {
     const startQuery = vi.fn(async (sql: string) => sql.startsWith('SELECT') ? { rows: [{ ...row, attempts: 4 }] } : { rows: [], rowCount: 1 });
-    const failedOrderQuery = vi.fn(async (sql: string) => sql.includes('UPDATE fulfillment_orders') ? { rows: [], rowCount: 1 } : { rows: [], rowCount: 1 });
+    const failedOrderQuery = vi.fn(async (_sql: string, _params?: unknown[]) => ({ rows: [], rowCount: 1 }));
     const connect = vi.fn().mockResolvedValueOnce(makeClient(startQuery)).mockResolvedValueOnce(makeClient(failedOrderQuery));
     const worker = new FulfillmentSagaWorker(
       { connect, query: vi.fn() } as never,
@@ -99,7 +99,7 @@ describe('FulfillmentSagaWorker', () => {
     await worker.runOnce();
 
     expect(failedOrderQuery.mock.calls.some(([sql, params]) =>
-      String(sql).includes('INSERT INTO outbox_events') && (params as unknown[])[2] === 'FulfillmentSagaFAILED',
+      sql.includes('INSERT INTO outbox_events') && params?.[2] === 'FulfillmentSagaFAILED',
     )).toBe(true);
 
     const retryPoolQuery = vi.fn().mockResolvedValue({ rowCount: 1 });
@@ -114,7 +114,7 @@ describe('FulfillmentSagaWorker', () => {
 
   it('stringifies a non-Error failure when exhausting retries', async () => {
     const startQuery = vi.fn(async (sql: string) => sql.startsWith('SELECT') ? { rows: [{ ...row, attempts: 4 }] } : { rows: [], rowCount: 1 });
-    const failedQuery = vi.fn(async (sql: string) => sql.includes('UPDATE fulfillment_orders') ? { rows: [], rowCount: 1 } : { rows: [], rowCount: 1 });
+    const failedQuery = vi.fn(async (_sql: string, _params?: unknown[]) => ({ rows: [], rowCount: 1 }));
     const worker = new FulfillmentSagaWorker(
       { connect: vi.fn().mockResolvedValueOnce(makeClient(startQuery)).mockResolvedValueOnce(makeClient(failedQuery)), query: vi.fn() } as never,
       { execute: vi.fn().mockRejectedValue('unexpected failure') } as never,

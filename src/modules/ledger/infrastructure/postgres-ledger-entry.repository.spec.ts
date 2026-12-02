@@ -16,6 +16,31 @@ function makeEntry() {
 }
 
 describe('PostgresLedgerEntryRepository', () => {
+  it('rolls back a wallet payment if neither an active hold nor a replay exists', async () => {
+    const query = vi.fn(async (sql: string) => {
+      if (sql.includes('FROM wallet_owners AS owner')) {
+        return { rows: [{ '?column?': 1 }], rowCount: 1 };
+      }
+      if (sql.includes('SELECT account_id, type')) {
+        return {
+          rowCount: 2,
+          rows: [{ account_id: 'cash', type: 'ASSET' }, { account_id: 'revenue', type: 'ASSET' }],
+        };
+      }
+      return { rows: [], rowCount: 0 };
+    });
+    const client = { query, release: vi.fn() };
+    const repository = new PostgresLedgerEntryRepository({
+      connect: vi.fn().mockResolvedValue(client),
+    } as unknown as Pool);
+
+    await expect(repository.save(makeEntry(), undefined, 'tenant-1', {
+      walletId: 'wallet-1', accountId: 'revenue', actorUserId: 'user-1', holdOrderId: 'order-1',
+    })).rejects.toMatchObject({ code: 'WALLET_HOLD_UNAVAILABLE' });
+    expect(query.mock.calls.at(-1)?.[0]).toBe('ROLLBACK');
+    expect(query.mock.calls.some(([sql]) => sql.includes('INSERT INTO journal_entries'))).toBe(false);
+  });
+
   it('resolves platform account keys and applies wallet owner or tenant-wide balance access', async () => {
     const query = vi.fn()
       .mockResolvedValueOnce({ rows: [{ account_id: 'platform-account' }] })
@@ -257,11 +282,11 @@ describe('PostgresLedgerEntryRepository', () => {
       .mockResolvedValueOnce({ rowCount: 1, rows: [{ account_id: 'cash', name: 'Cash', type: 'ASSET', currency: null, balance_minor_units: null }] })
       .mockResolvedValueOnce({ rowCount: 0, rows: [] });
     const repository = new PostgresLedgerEntryRepository({ query } as unknown as Pool);
-    expect(await repository.getBalance('cash')).toEqual([{
+    expect(await repository.getBalance('cash', 'tenant-1')).toEqual([{
       accountId: 'cash', accountName: 'Cash', accountType: 'ASSET', currency: null, balanceMinorUnits: '0',
       postedMinorUnits: '0', availableMinorUnits: '0', pendingOutgoingMinorUnits: '0',
     }]);
-    await expect(repository.getBalance('missing')).rejects.toThrow(DomainNotFoundError);
+    await expect(repository.getBalance('missing', 'tenant-1')).rejects.toThrow(DomainNotFoundError);
   });
 
   it('reads history with and without a cursor', async () => {

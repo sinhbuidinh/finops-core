@@ -19,6 +19,6 @@ describe('InventoryItem', () => {
     { id: 'sku', totalQty: 1, version: -1 },
     { id: 'sku', totalQty: 1, version: 0.5 },
   ])('rejects invalid inventory input %#', (input) => {
-    expect(() => InventoryItem.create(input)).toThrow(DomainValidationError);
+    expect(() => InventoryItem.create({ tenantId: 'tenant-1', ...input })).toThrow(DomainValidationError);
   });
 });

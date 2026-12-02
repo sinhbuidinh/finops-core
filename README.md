@@ -1,39 +1,108 @@
-# Initial project scaffold
+# Commerce & FinOps Core
 
-```sh
-docker run --rm -v "${PWD}:/app" -w /app node:20-alpine npx -y @nestjs/cli new . --package-manager npm
+A NestJS modular monolith for multi-tenant order processing. Tenant quota controls admission, the approval workflow gates policy-sensitive orders, the fulfillment saga reserves inventory and settles payment, and the double-entry ledger records financial movements.
+
+```mermaid
+flowchart LR
+    Client --> API[NestJS HTTP API]
+    API --> Quota[Tenant and quota]
+    API --> Fulfillment[Order and fulfillment]
+    Fulfillment --> Approval[Approval workflow and audit]
+    Fulfillment --> Ledger[Double-entry ledger]
+    Fulfillment --> Inventory[Inventory adapter]
+    Fulfillment --> Jobs[Durable saga jobs]
+    Jobs --> Fulfillment
+    Fulfillment --> Outbox[Transactional outbox]
 ```
 
-# Start PostgreSQL and Redis
+## Local setup
 
-```sh
-docker compose up -d postgres redis
+Use Node.js 26, npm, and Docker Compose. Create a local `.env` with the following settings. Generate the two auth secrets independently, for example with `openssl rand -hex 32`.
+
+```dotenv
+DB_HOST=localhost
+DB_USER=postgres
+DB_PASSWORD=postgres
+DB_NAME=finops_core
+REDIS_HOST=localhost
+AUTH_JWT_SECRET=<generated-secret>
+AUTH_BOOTSTRAP_TOKEN=<generated-bootstrap-token>
+APPROVAL_RULES_JSON='[{"id":"large-usd","type":"amount-threshold","parameters":{"currency":"USD","minorUnits":"10000"}},{"id":"euro-review","type":"currency","parameters":{"currency":"EUR"}},{"id":"manual-review","type":"metadata-flag","parameters":{"flag":"manualReview"}}]'
 ```
 
-# Apply database migrations
-
 ```sh
+npm ci
+docker compose up -d --wait postgres redis
 npm run db:migrate
+npm start
 ```
 
-The migration runner records applied filenames in `schema_migrations` and applies each new SQL file once. For an existing database that has already had every migration currently in the repository applied, initialize the history once with `npm run db:migrate -- --baseline`; this records the current files without executing them. Do not baseline a fresh or partially migrated database. Add a new migration file for schema changes instead of editing a migration that has already been applied.
+`DATABASE_URL` overrides the individual PostgreSQL settings when supplied. The migration runner records applied files in `schema_migrations`. Apply migrations to the same database the API will use. Check the API with `GET /health/live` and PostgreSQL readiness with `GET /health/ready`.
 
-# Build and start the API
+Bootstrap the first super administrator with `POST /auth/bootstrap`, then remove `AUTH_BOOTSTRAP_TOKEN` from the environment. The inventory and order guide covers bootstrap, login, tenant membership, inventory creation, and wallet funding prerequisites. [Inventory and order curl guide](docs/inventory-order-curl-guide.md)
+
+## Approval rules
+
+Set `APPROVAL_RULES_JSON` before startup. It defaults to `[]`. Rules have unique IDs and may include a `tenantId` to target one tenant. Every matching rule creates one sequential step in configuration order. The workflow stores the steps when the order is placed.
+
+| Type | Parameters | Matches when |
+| --- | --- | --- |
+| `amount-threshold` | `currency`, `minorUnits` as a positive integer string | Currency matches and the amount meets or exceeds the threshold |
+| `currency` | `currency` | The order uses that currency |
+| `metadata-flag` | `flag` | The caller sends that flag with the boolean value `true` |
+
+Use metadata flags for opt-in review and amount or currency for mandatory policy. Register a new evaluator in the `RULE_EVALUATORS` provider array to extend the policy engine.
+
+## Walk through an approval
+
+With the example rules, submit a funded USD order for 10,000 minor units and opt in to manual review. Set `TOKEN` to the wallet owner's login token, `APPROVER_TOKEN` to an eligible user's token, and `WALLET_ID` and `SKU` to resources in the selected tenant. The examples use Bash and require `jq`.
 
 ```sh
-docker compose up -d --build api
+BASE=http://localhost:3000
+TENANT=tenant-1
+
+ORDER=$(curl -fsS -X POST "$BASE/orders" \
+  -H "Authorization: Bearer $TOKEN" -H "X-Tenant-Id: $TENANT" \
+  -H 'Idempotency-Key: demo-order-1' -H 'Content-Type: application/json' \
+  -d "{\"inventoryItemId\":\"$SKU\",\"quantity\":1,\"metadata\":{\"manualReview\":true},\"payment\":{\"id\":\"demo-payment-1\",\"walletId\":\"$WALLET_ID\",\"description\":\"Demo order\",\"amount\":{\"currency\":\"USD\",\"minorUnits\":\"10000\"}}}")
+ORDER_ID=$(printf '%s' "$ORDER" | jq -r .id)
+
+curl -fsS "$BASE/approvals/$ORDER_ID" \
+  -H "Authorization: Bearer $APPROVER_TOKEN" -H "X-Tenant-Id: $TENANT"
+
+for STEP in 1 2; do
+  curl -fsS -X POST "$BASE/approvals/$ORDER_ID/decisions" \
+    -H "Authorization: Bearer $APPROVER_TOKEN" -H "X-Tenant-Id: $TENANT" \
+    -H "Idempotency-Key: demo-approval-$STEP" -H 'Content-Type: application/json' \
+    -d "{\"step\":$STEP,\"decision\":\"APPROVE\",\"reason\":\"Policy checks complete\"}"
+done
+
+curl -fsS "$BASE/orders/$ORDER_ID" \
+  -H "Authorization: Bearer $TOKEN" -H "X-Tenant-Id: $TENANT"
 ```
 
-# Check log NestJS
+Order creation returns HTTP 202 with `PENDING_APPROVAL` and a null `sagaId` when rules match. The final approval writes a durable saga job and returns its ID. Use `GET /orders/:id` to track asynchronous fulfillment. A `REJECT` decision on the current step ends the workflow and releases the wallet hold. Orders with no rule matches enter fulfillment immediately.
+
+Approvers and tenant administrators can inspect workflows and decide orders in their selected tenant. Super administrators can select any tenant. A decision returns HTTP 200 and requires an idempotency key, the current step, and a reason. Stale steps and conflicting key reuse return HTTP 409. The workflow read includes the append-only audit history.
+
+## Design and verification
+
+- Tenant-scoped quota checks and wallet authorization happen before work is queued.
+- A workflow row lock serializes decisions. The decision, audit record, order transition, saga job, and idempotency response share a PostgreSQL transaction.
+- The saga compensates inventory reservations on payment failure. Ledger entries use integer minor units, balanced debits and credits, and append-only reversals.
+- The outbox records fulfillment outcomes alongside state changes for retryable delivery.
 
 ```sh
-docker logs -f nest_api
+npm run lint
+npm run typecheck
+npm run test:unit
+INVENTORY_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/finops_test npm run test:integration
+INVENTORY_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/finops_test npm run test:e2e
 ```
 
-The database connection uses `DATABASE_URL` when set; otherwise it reads `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, and `DB_NAME` (defaults: `localhost`, `5432`, `postgres`, `postgres`, and `finops_core`).
+Create the dedicated `finops_test` PostgreSQL database before running the database suites. The integration and E2E suites apply the needed migrations themselves. GitHub Actions provisions PostgreSQL and Redis and runs all four checks. [CI workflow](.github/workflows/ci.yml)
 
-`IdempotencyStore.acquire()` claims `(scope, key)` atomically and reports whether the caller owns the key, should replay a stored response, is already in progress, or reused the key with another fingerprint. Complete successful requests with `complete()` and call `release()` when a failed request should be retried. Expired rows are cleaned up periodically.
-
-For transactional events, call `OutboxRepository.enqueue()` with the same `PoolClient` used for domain writes. Register delivery handlers with `OutboxEventBus.subscribe(eventName, handler)`; a delivery is marked published only after all matching handlers resolve. Failures retry with capped exponential backoff and then move to `DEAD_LETTER` for inspection.
-
-Outbox delivery allows three total attempts by default (the initial delivery plus two retries). Set `OUTBOX_MAX_ATTEMPTS` to a positive integer to change the limit; for example, `OUTBOX_MAX_ATTEMPTS=5` permits five total delivery attempts. The relay and order creation require the `outbox_events` table, so run the migration command against the same PostgreSQL database configured by `DATABASE_URL` (or the `DB_*` settings).
+- [Architecture and test setup](docs/architecture.md)
+- [Architecture decision records](docs/adr)
+- [Tenant quota](docs/tenant-quota.md)
+- [Ledger](docs/ledger.md)

@@ -14,6 +14,6 @@ describe('StockReservation', () => {
     { id: 'r', itemId: 'sku', quantity: -1 },
     { id: 'r', itemId: 'sku', quantity: 1.1 },
   ])('rejects invalid reservation input %#', (input) => {
-    expect(() => StockReservation.create(input)).toThrow(DomainValidationError);
+    expect(() => StockReservation.create({ tenantId: 'tenant-1', ...input })).toThrow(DomainValidationError);
   });
 });

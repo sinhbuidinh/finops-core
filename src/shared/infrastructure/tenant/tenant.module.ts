@@ -2,6 +2,7 @@ import { TenantQuotaModule } from '../../../modules/tenant-quota/tenant-quota.mo
 import { TenantPlansController } from '../../../modules/tenant-quota/presentation/tenant-plans.controller.js';
 import { Global, MiddlewareConsumer, Module, type NestModule } from '@nestjs/common';
 import { OrdersController } from '../../../modules/fulfillment-saga/orders.controller.js';
+import { OrderApprovalsController } from '../../../modules/fulfillment-saga/order-approvals.controller.js';
 import { InventoryController } from '../../../modules/inventory/inventory.controller.js';
 import { TenantAuthGuard } from './tenant-auth.guard.js';
 import { TenantContextMiddleware } from './tenant-context.middleware.js';
@@ -23,6 +24,6 @@ import { LedgerController } from '../../../modules/ledger/ledger.controller.js';
 })
 export class TenantModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {
-    consumer.apply(TenantContextMiddleware).forRoutes(InventoryController, OrdersController, LedgerController);
+    consumer.apply(TenantContextMiddleware).forRoutes(InventoryController, OrdersController, OrderApprovalsController, LedgerController);
   }
 }

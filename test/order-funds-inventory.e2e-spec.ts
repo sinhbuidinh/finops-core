@@ -20,6 +20,8 @@ const testUserId = randomUUID();
 const tenantToken = createTenantToken(tenantId, testUserId);
 const otherUserId = randomUUID();
 const superAdminId = randomUUID();
+const approverId = randomUUID();
+const otherTenantId = `${tenantId}-other`;
 
 describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
   let app: INestApplication<App>;
@@ -33,6 +35,10 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
   beforeAll(async () => {
     process.env.AUTH_JWT_SECRET = testJwtSecret;
     process.env.SAGA_MAX_ATTEMPTS = '1';
+    process.env.APPROVAL_RULES_JSON = JSON.stringify([
+      { id: 'manual-review', type: 'metadata-flag', parameters: { flag: 'manualReview' } },
+      { id: 'finance-review', type: 'metadata-flag', parameters: { flag: 'financeReview' } },
+    ]);
 
     schema = `order_flow_${randomUUID().replaceAll('-', '')}`;
     adminPool = new Pool({ connectionString: testDatabaseUrl });
@@ -60,6 +66,9 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
       .overrideProvider(AuthUserRepository)
       .useValue({ findById: async (id: string) => id === superAdminId ? {
         id, username: id, passwordHash: '', role: USER_ROLE.SUPER_ADMIN, tenantRoles: [], active: true,
+      } : id === approverId ? {
+        id, username: id, passwordHash: '', role: null, active: true,
+        tenantRoles: [tenantId, otherTenantId].map((tenantId) => ({ tenantId, role: USER_ROLE.APPROVER })),
       } : (id === testUserId || id === otherUserId) ? {
         id, username: id, passwordHash: '', role: null,
         tenantRoles: [{ tenantId, role: USER_ROLE.FINANCE_MANAGER }], active: true,
@@ -86,9 +95,91 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
 
   afterAll(async () => {
     await app?.close();
+    delete process.env.APPROVAL_RULES_JSON;
     await migrationPool?.end();
     if (schema) await adminPool?.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await adminPool?.end();
+  });
+
+  it('audits sequential approvals and enqueues exactly one saga at the final decision', async () => {
+    const walletId = await createWallet();
+    const itemId = `sku-${randomUUID()}`;
+    await fundWallet(walletId, '2000');
+    await createItem(itemId, 3);
+    const input = { ...orderBody(itemId, walletId, 2, '500'), metadata: { manualReview: true, financeReview: true } };
+    const created = await request(app.getHttpServer()).post('/orders').set(authHeaders())
+      .set('Idempotency-Key', randomUUID()).send(input).expect(202);
+    const orderId = created.body.id as string;
+    expect(created.body).toMatchObject({ state: 'PENDING_APPROVAL', sagaId: null });
+    await expectPaymentHold(orderId, WalletPaymentHoldState.AUTHORIZED, '500');
+    await expectInventory(itemId, { availableQty: 3, reservedQty: 0 });
+    const jobs = () => migrationPool.query('SELECT saga_id FROM fulfillment_saga_jobs WHERE order_id = $1', [orderId]);
+    expect((await jobs()).rowCount).toBe(0);
+
+    const url = `/approvals/${orderId}`;
+    const headers = authHeaders(createTenantToken(tenantId, approverId));
+    await request(app.getHttpServer()).get(url).expect(401);
+    await request(app.getHttpServer()).get(url).set(authHeaders()).expect(403);
+    await request(app.getHttpServer()).get(url).set({ ...headers, 'X-Tenant-Id': otherTenantId }).expect(404);
+    await request(app.getHttpServer()).get(url).set(headers).expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ currentStep: 1, steps: [
+        { number: 1, ruleId: 'manual-review' }, { number: 2, ruleId: 'finance-review' },
+      ] });
+    });
+    const approve = (step: number, key = randomUUID() as string) => request(app.getHttpServer()).post(`${url}/decisions`)
+      .set(headers).set('Idempotency-Key', key).send({ step, decision: 'APPROVE', reason: 'Policy requirements met' });
+    await request(app.getHttpServer()).post(`${url}/decisions`).set(headers)
+      .set('Idempotency-Key', randomUUID()).send({ decision: 'APPROVE' }).expect(400);
+    await approve(2).expect(409);
+    const firstKey = randomUUID();
+    const first = await approve(1, firstKey).expect(200);
+    expect(first.body).toMatchObject({ state: 'PENDING_APPROVAL', currentStep: 2, sagaId: null });
+    await approve(1, firstKey).expect(200, first.body);
+    await approve(2, firstKey).expect(409);
+    expect((await jobs()).rowCount).toBe(0);
+
+    const results = await Promise.all([approve(2), approve(2)]);
+    expect(results.map((response) => response.status).sort((left, right) => left - right)).toEqual([200, 409]);
+    const sagaId = results.find((response) => response.status === 200)?.body.sagaId;
+    expect((await jobs()).rows).toEqual([{ saga_id: sagaId }]);
+    await request(app.getHttpServer()).get(url).set(headers).expect(200).expect(({ body }) => {
+      expect(body.audit).toEqual([
+        expect.objectContaining({ actorId: testUserId, action: 'START', fromState: 'DRAFT', toState: 'PENDING_APPROVAL', timestamp: expect.any(String) }),
+        expect.objectContaining({ actorId: approverId, action: 'APPROVE', step: 1, toState: 'PENDING_APPROVAL' }),
+        expect.objectContaining({ actorId: approverId, action: 'APPROVE', step: 2, toState: 'APPROVED', reason: 'Policy requirements met' }),
+      ]);
+    });
+    await expectOrderState(orderId, OrderState.CONFIRMED);
+    await expectPaymentHold(orderId, WalletPaymentHoldState.POSTED, '500', input.payment.id);
+  });
+
+  it('rejects an order, releases its hold and protects the audit rows from mutation', async () => {
+    const walletId = await createWallet();
+    const itemId = `sku-${randomUUID()}`;
+    await fundWallet(walletId, '1000');
+    await createItem(itemId, 3);
+    const input = { ...orderBody(itemId, walletId, 2, '500'), metadata: { manualReview: true } };
+    const created = await request(app.getHttpServer()).post('/orders').set(authHeaders())
+      .set('Idempotency-Key', randomUUID()).send(input).expect(202);
+    const orderId = created.body.id as string;
+    const headers = authHeaders(createTenantToken(tenantId, approverId));
+    await request(app.getHttpServer()).post(`/approvals/${orderId}/decisions`).set(headers)
+      .set('Idempotency-Key', randomUUID()).send({ step: 1, decision: 'REJECT', reason: 'Policy exception denied' })
+      .expect(200).expect(({ body }) => expect(body).toMatchObject({ state: 'REJECTED', currentStep: null }));
+    await expectOrderState(orderId, OrderState.REJECTED);
+    await expectPaymentHold(orderId, WalletPaymentHoldState.RELEASED, '500');
+    await expectWalletBalance(walletId, '1000');
+    await expectNoJournalEntry(input.payment.id);
+    expect((await migrationPool.query('SELECT 1 FROM fulfillment_saga_jobs WHERE order_id = $1', [orderId])).rowCount).toBe(0);
+    for (const sql of [
+      'UPDATE approval_audit_entries SET reason = reason',
+      'DELETE FROM approval_audit_entries',
+      'TRUNCATE approval_audit_entries',
+    ]) await expect(migrationPool.query(sql)).rejects.toThrow('Approval audit entries are append-only');
+    await request(app.getHttpServer()).get(`/approvals/${orderId}`).set(headers).expect(200).expect(({ body }) => {
+      expect(body.audit).toHaveLength(2);
+      expect(body.audit[1]).toMatchObject({ action: 'REJECT', toState: 'REJECTED', reason: 'Policy exception denied' });
+    });
   });
 
   it('rejects an order with insufficient available funds before inventory reservation', async () => {
@@ -174,7 +265,7 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     const submit = () => request(app.getHttpServer()).post('/orders').set(authHeaders())
       .set('Idempotency-Key', randomUUID()).send(orderBody(itemId, walletId, 1, '700'));
     const results = await Promise.all([submit(), submit()]);
-    expect(results.map((result) => result.status).sort()).toEqual([202, 409]);
+    expect(results.map((result) => result.status).sort((left, right) => left - right)).toEqual([202, 409]);
     const accepted = results.find((result) => result.status === 202)!;
     expect(results.find((result) => result.status === 409)?.body.code).toBe('INSUFFICIENT_WALLET_BALANCE');
     await expectPaymentHold(accepted.body.id, WalletPaymentHoldState.AUTHORIZED, '700');

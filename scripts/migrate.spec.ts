@@ -23,6 +23,25 @@ describe('applyMigrations', () => {
     expect(log).toHaveBeenCalledWith('No SQL migrations found.');
   });
 
+  it('refuses to refresh when there are no SQL migrations', async () => {
+    const connect = vi.fn();
+    await expect(
+      applyMigrations({ connect } as never, [], vi.fn(), { refresh: true }),
+    ).rejects.toThrow('Cannot refresh without SQL migrations');
+    expect(connect).not.toHaveBeenCalled();
+  });
+
+  it('rejects combining baseline and refresh before connecting', async () => {
+    const connect = vi.fn();
+    await expect(
+      applyMigrations({ connect } as never, ['001_initial.sql'], vi.fn(), {
+        baseline: true,
+        refresh: true,
+      }),
+    ).rejects.toThrow('Refresh and baseline are mutually exclusive');
+    expect(connect).not.toHaveBeenCalled();
+  });
+
   it('skips recorded migrations and records a new migration in the same transaction', async () => {
     const query = vi.fn(async (sql: string) =>
       sql === 'SELECT migration_name FROM schema_migrations'

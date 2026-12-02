@@ -48,9 +48,9 @@ describe('UserManagementService', () => {
       .rejects.toThrow('Provide a username, a password of at least 12 characters, and tenant assignments');
     await expect(service.createUser({ username: 'staff', password: 'long-enough-password', tenants: [] }))
       .rejects.toThrow(UnprocessableEntityException);
-    await expect(service.createUser({ username: 'staff', password: 'long-enough-password', tenants: [{ tenantId: 'tenant-a', role: 'arbitrary' }] }))
+    await expect(service.createUser({ username: 'staff', password: 'long-enough-password', tenants: [{ tenantId: 'tenant-a', role: 'arbitrary' as never }] }))
       .rejects.toThrow('Request tenant role(arbitrary) is invalid');
-    await expect(service.createUser({ username: 'staff', password: 'long-enough-password', tenants: [{ tenantId: 'tenant-a', role: '' }] }))
+    await expect(service.createUser({ username: 'staff', password: 'long-enough-password', tenants: [{ tenantId: 'tenant-a', role: '' as never }] }))
       .rejects.toThrow('Request tenant role(undefined) is invalid');
     await expect(service.createUser({ username: 'staff', password: 'long-enough-password', tenants: [{ tenantId: '  ', role: USER_ROLE.OPERATOR }] }))
       .rejects.toThrow('Each tenant assignment needs tenantId');

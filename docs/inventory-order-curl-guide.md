@@ -213,7 +213,7 @@ The API responds with `202 Accepted` and an order object containing `id`, `tenan
 ORDER_ID='<id-from-order-response>'
 ```
 
-The initial response can say `APPROVED`. A background worker then moves the order through `RESERVING_STOCK` and `SETTLING_PAYMENT` to `CONFIRMED`. Those intermediate states can pass quickly.
+When approval rules match, the initial response is `PENDING_APPROVAL` with a null `sagaId`. An approver can inspect and decide the workflow using the [approval walkthrough](../README.md#walk-through-an-approval). Once the order reaches `APPROVED`, a background worker moves it through `RESERVING_STOCK` and `SETTLING_PAYMENT` to `CONFIRMED`. Those intermediate states can pass quickly.
 
 ## 8. Poll for order status and verify stock and balance
 
@@ -244,7 +244,7 @@ The worker may post the payment before the first balance read. To check the reco
 psql "$DATABASE_URL" -c "SELECT state, amount_minor_units, currency, journal_entry_id FROM wallet_payment_holds WHERE order_id = '$ORDER_ID';"
 ```
 
-Expect `POSTED` with the payment ID in `journal_entry_id` after confirmation, or `RELEASED` with a null journal ID after cancellation or failure before posting. On confirmation, `reservedQty` should increase by the order quantity and `availableQty` should decrease by the same amount. To verify release on failure, submit a fresh order with sufficient funds and a quantity above current stock, then poll until `FAILED`.
+Expect `POSTED` with the payment ID in `journal_entry_id` after confirmation, or `RELEASED` with a null journal ID after rejection, cancellation, or failure before posting. On confirmation, `reservedQty` should increase by the order quantity and `availableQty` should decrease by the same amount. To verify release on failure, submit a fresh order with sufficient funds and a quantity above current stock, then poll until `FAILED`.
 
 To verify insufficient funds, submit a fresh order with a payment above the available balance and within the tenant's order limit. Use a new idempotency key and payment ID. Expect HTTP 409 with `code: INSUFFICIENT_WALLET_BALANCE` and verify that the wallet and inventory values stay the same.
 

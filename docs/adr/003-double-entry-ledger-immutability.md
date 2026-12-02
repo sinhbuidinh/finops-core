@@ -22,7 +22,7 @@ We will model financial movements using an **append-only Double-Entry Ledger** w
 
 ### Positive
 * Built-in mathematical invariant (`Debit === Credit`) catches accounting bugs early.
-* Complete, tamper-evident audit trail of every debit, credit, and reversal.
+* Append-only history of posted debits, credits, and reversals.
 * Eliminates floating-point precision bugs.
 
 ### Negative / Trade-offs

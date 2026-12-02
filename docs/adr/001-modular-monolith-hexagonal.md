@@ -33,4 +33,4 @@ Cross-module communication happens through explicit application ports/events rat
 
 ## Implementation Notes
 
-The order HTTP adapter lives with the fulfillment bounded context. It delegates to the application service, which stores order state and an asynchronous saga job in PostgreSQL; the worker updates the order as fulfillment progresses. Mutating order routes use the shared idempotency store. This keeps transport and persistence concerns outside the domain state machine while allowing the current modules to share one deployment and database.
+The order HTTP adapter lives with the fulfillment bounded context. Its application service stores order state in PostgreSQL and calls the approval workflow use cases when rules match. The approval and fulfillment modules share the placement and decision transactions. Mutating order and approval routes use the shared idempotency store. The inventory adapter supports fulfillment as a separate Nest provider module within the fulfillment bounded context.

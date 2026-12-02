@@ -18,7 +18,9 @@ function setup() {
     release: vi.fn().mockResolvedValue(undefined),
   };
   const ledger = { requireWalletOwner: vi.fn().mockResolvedValue({ walletId: 'wallet-1', ledgerAccountId: 'account-1' }), authorizeOrderPayment: vi.fn() };
-  return { service: new FulfillmentSagaService(pool as never, idempotency as never, ledger as never, { checkOrder: vi.fn() } as never, { consumeOrder: vi.fn() } as never), pool, client, clientQuery, release, idempotency, ledger };
+  const startWorkflow = { plan: vi.fn().mockReturnValue([]), execute: vi.fn() };
+  const submitDecision = { execute: vi.fn() };
+  return { service: new FulfillmentSagaService(pool as never, idempotency as never, ledger as never, { checkOrder: vi.fn() } as never, { consumeOrder: vi.fn() } as never, startWorkflow as never, submitDecision as never), pool, client, clientQuery, release, idempotency, ledger, startWorkflow, submitDecision };
 }
 
 describe('FulfillmentSagaService', () => {

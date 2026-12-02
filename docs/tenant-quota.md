@@ -6,7 +6,7 @@
 | GROWTH     |                1,000 |  10,000,000 minor units |                     300 |
 | ENTERPRISE |               10,000 | 100,000,000 minor units |                   1,200 |
 
-The amount cap applies to the payment amount in the order's stated currency. It uses that currency's minor units and does not perform foreign-exchange conversion. Monthly usage counts accepted orders, including orders that later fail or are canceled. An idempotent replay uses one request from the rate limit and no additional monthly order quota.
+The amount cap applies to the payment amount in the order's stated currency. It uses that currency's minor units and does not perform foreign-exchange conversion. Monthly usage counts accepted orders, including orders that later fail, are canceled, or are rejected in approval. An idempotent replay uses one request from the rate limit and no additional monthly order quota.
 
 Authenticated orders, ledger, inventory, and tenant user management share a tenant rate bucket. A tenant selects its scope with `X-Tenant-Id` when required by authentication. Rate exhaustion returns `429` with `Retry-After` in seconds. Amount or monthly order quota violations return `422` with `ORDER_AMOUNT_EXCEEDED` or `MONTHLY_ORDER_QUOTA_EXCEEDED`.
 

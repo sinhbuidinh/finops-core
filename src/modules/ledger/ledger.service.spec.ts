@@ -1,4 +1,5 @@
 import { Money } from '../../shared/domain/money.js';
+import type { PoolClient } from 'pg';
 import { JOURNAL_SIDES, JournalEntry } from './domain/journal-entry.js';
 import { LedgerService } from './ledger.service.js';
 
@@ -27,6 +28,21 @@ describe('LedgerService', () => {
     return { service: new LedgerService(post as never, reverse as never, entries as never), post, reverse, entries };
   }
 
+  it.each(['0', '-1', '9223372036854775808'])(
+    'rejects an unpostable authorization amount %s before reaching the repository',
+    (minorUnits) => {
+      const { service } = setup();
+      expect(() => service.authorizeOrderPayment({} as PoolClient, {
+        orderId: 'order-1',
+        tenantId: 'tenant-1',
+        actorUserId: 'user-1',
+        walletId: 'wallet-1',
+        accountId: 'wallet-account:wallet-1',
+        amount: { currency: 'USD', minorUnits },
+      })).toThrow('Payment amount must be positive and fit in a journal line');
+    },
+  );
+
   it('fingerprints post and reversal requests and delegates reads', async () => {
     const { service, post, reverse, entries } = setup();
     await service.post({
@@ -48,28 +64,29 @@ describe('LedgerService', () => {
 
   it('validates page size and cursor, and returns a cursor only when another page exists', async () => {
     const { service, entries } = setup([entry, entry]);
-    const page = await service.getHistory(undefined, '1');
+    const page = await service.getHistory(undefined, '1', 'tenant-1');
     expect(page.items).toEqual([entry]);
     expect(page.nextCursor).toBeTruthy();
-    expect(entries.getHistory).toHaveBeenCalledWith({ limit: 2, after: undefined });
+    expect(entries.getHistory).toHaveBeenCalledWith({ limit: 2, after: undefined, tenantId: 'tenant-1' });
 
     entries.getHistory.mockResolvedValueOnce([entry]);
-    const finalPage = await service.getHistory(page.nextCursor!, '2');
+    const finalPage = await service.getHistory(page.nextCursor!, '2', 'tenant-1');
     expect(finalPage.nextCursor).toBeNull();
     expect(entries.getHistory).toHaveBeenLastCalledWith({
       limit: 3,
+      tenantId: 'tenant-1',
       after: { id: 'entry-1', postedAt: entry.postedAt },
     });
 
     entries.getHistory.mockResolvedValueOnce([]);
-    expect(await service.getHistory(undefined, undefined)).toMatchObject({ items: [], nextCursor: null });
-    await expect(service.getHistory(undefined, '0')).rejects.toThrow('limit must be an integer');
-    await expect(service.getHistory(undefined, '101')).rejects.toThrow('limit must be an integer');
-    await expect(service.getHistory(undefined, '1.5')).rejects.toThrow('limit must be an integer');
-    await expect(service.getHistory('not-a-cursor', '1')).rejects.toThrow('Invalid journal history cursor');
-    await expect(service.getHistory(Buffer.from(JSON.stringify({ id: '', postedAt: '2026-01-01T00:00:00.000Z' })).toString('base64url'), '1'))
+    expect(await service.getHistory(undefined, undefined, 'tenant-1')).toMatchObject({ items: [], nextCursor: null });
+    await expect(service.getHistory(undefined, '0', 'tenant-1')).rejects.toThrow('limit must be an integer');
+    await expect(service.getHistory(undefined, '101', 'tenant-1')).rejects.toThrow('limit must be an integer');
+    await expect(service.getHistory(undefined, '1.5', 'tenant-1')).rejects.toThrow('limit must be an integer');
+    await expect(service.getHistory('not-a-cursor', '1', 'tenant-1')).rejects.toThrow('Invalid journal history cursor');
+    await expect(service.getHistory(Buffer.from(JSON.stringify({ id: '', postedAt: '2026-01-01T00:00:00.000Z' })).toString('base64url'), '1', 'tenant-1'))
       .rejects.toThrow('Invalid journal history cursor');
-    await expect(service.getHistory(Buffer.from(JSON.stringify({ id: 'entry-1', postedAt: 'invalid' })).toString('base64url'), '1'))
+    await expect(service.getHistory(Buffer.from(JSON.stringify({ id: 'entry-1', postedAt: 'invalid' })).toString('base64url'), '1', 'tenant-1'))
       .rejects.toThrow('Invalid journal history cursor');
   });
 

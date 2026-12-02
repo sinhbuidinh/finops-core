@@ -38,8 +38,10 @@ Each module is organized into four concentric layers with strict inward dependen
 Dependency Rule: Inner layers never import from outer layers.
 Domain has zero external runtime dependencies beyond standard TypeScript/language primitives.
 
-2.2 End-to-End Request & Event Flow
-```sequenceDiagram
+### 2.2 End-to-End Request & Event Flow
+
+```mermaid
+sequenceDiagram
     autonumber
     participant Client
     participant API as NestJS API (Guard & Controller)
@@ -50,29 +52,41 @@ Domain has zero external runtime dependencies beyond standard TypeScript/languag
     participant Outbox as Outbox Relay & Worker
 
     Client->>API: POST /orders (Idempotency-Key, X-Tenant-Id)
-    API->>Quota: Check rate-limit & monthly order quota (Redis + DB)
-    Quota-->>API: Allowed (quota consumed)
-    API->>Order: PlaceOrderUseCase
+    API->>Quota: Admit request
+    API->>Order: Create order
+    Order->>Quota: Consume quota in placement transaction
+    Order->>Ledger: Authorize wallet hold
+    Order->>Workflow: Evaluate configured rules
 
-    alt Order requires approval (RuleEvaluator)
-        Order->>Workflow: Start approval workflow
-        Workflow-->>Order: PENDING_APPROVAL + AuditLog
-        Order-->>Client: 202 Accepted (PENDING_APPROVAL)
-        Note over Workflow: Approver submits decision -> emits OrderApprovedEvent
+    alt Rules match
+        Order->>Workflow: Persist matched steps and start audit entry
+        API-->>Client: 202 Accepted (PENDING_APPROVAL)
+        loop Current step until final decision
+            Client->>API: POST /approvals/:id/decisions
+            API->>Order: Submit approval decision
+            Order->>Workflow: Lock workflow, record decision and append audit
+            alt Rejection
+                Order->>Ledger: Release hold with REJECTED transition
+            else Final approval
+                Order->>Order: Transition to APPROVED and persist saga job
+            end
+            API-->>Client: 200 OK
+        end
+    else No rules match
+        Order->>Order: Persist approved order and saga job
+        API-->>Client: 202 Accepted (APPROVED)
     end
 
-    Order->>Order: Transition state -> APPROVED (StateMachine)
-    Order->>Order: Reserve Inventory (Optimistic/Pessimistic Lock)
-    Order->>Ledger: Post balanced Debit/Credit JournalEntry (Idempotent)
-
-    alt Ledger / Settlement fails
-        Ledger-->>Order: Failure
-        Order->>Order: Compensate (Release Stock & Reverse Hold)
-        Order-->>Client: Order FAILED (Compensated)
-    else Succeeded
-        Order->>Order: Write Domain Event to Outbox Table (Same DB Tx)
-        Order-->>Client: 201 Created (CONFIRMED)
-        Outbox->>Outbox: Poll & publish events with retry/DLQ
+    opt Saga job queued
+        Order->>Order: Worker claims job and reserves inventory
+        Order->>Ledger: Capture hold and post balanced journal entry
+        alt Fulfillment fails after retries
+            Order->>Order: Compensate and mark FAILED
+        else Fulfillment succeeds
+            Order->>Order: Mark CONFIRMED
+        end
+        Order->>Outbox: Record fulfillment outcome in state transaction
+        Outbox->>Outbox: Deliver with retry and dead-letter handling
     end
 ```
 
@@ -89,7 +103,7 @@ Domain has zero external runtime dependencies beyond standard TypeScript/languag
 
 - Execution flow:
 
-1. Compute request fingerprint (tenantId + method + path + payloadHash).
+1. Scope the key to the tenant and operation and fingerprint the request. Approval decisions include the authenticated actor in the fingerprint.
 
 2. Check idempotency store:
 
@@ -118,9 +132,9 @@ Domain has zero external runtime dependencies beyond standard TypeScript/languag
 ### 3.5 Error Handling & Observability
 * **Domain / Application Errors:** Represent expected business failures explicitly (e.g., Result<T, DomainError> or typed domain exceptions mapped cleanly in an HTTP Exception Filter) rather than leaking raw ORM/driver errors.
 
-* **Structured Logging:** Use structured JSON logs (pino) enriched with correlationId, tenantId, userId, and orderId via AsyncLocalStorage.
+* **Structured Logging:** The API uses a JSON logger and request correlation IDs through AsyncLocalStorage.
 
-* **Health & Metrics:** Expose /health/live and /health/ready (verifying DB and Redis connectivity) plus Prometheus-compatible metrics if enabled.
+* **Health & Metrics:** The API exposes `/health/live` and `/health/ready`, which checks PostgreSQL.
 
 ## 4. SOLID Principles in Practice
 |Principle|Concrete Implementation in This Codebase|
@@ -155,11 +169,11 @@ src/
 ```
 
 ## 6. Testing Strategy
-* **Unit Tests (test/unit/):** Test pure domain entities, Money arithmetic, DoubleEntryValidator, OrderStateMachine, ApprovalRuleEvaluators, and Use Cases with mocked ports. Fast, deterministic, no DB/Redis required.
+* **Unit tests:** Colocated `*.spec.ts` files cover domain entities, value objects, rule evaluators, and use cases with mocked ports.
 
 * **Integration Tests (test/integration/):** Test repositories, optimistic/pessimistic locking, idempotency store, and transactional outbox against real PostgreSQL and Redis instances (via Docker Compose or Testcontainers).
 
-* **End-to-End Tests (test/e2e/):** Exercise HTTP endpoints across full business flows (quota check -> approval -> saga -> ledger -> outbox), including failure/compensation paths.
+* **End-to-end tests:** The `test/*.e2e-spec.ts` files exercise HTTP and PostgreSQL-backed order flows, including sequential approval, rejection, and compensation.
 
 ### 6.1 Running Tests with Docker Compose
 
@@ -207,8 +221,9 @@ Maintain concise decision logs under docs/adr/:
 
 * **docs/adr/001-modular-monolith-hexagonal.md** — Why modular monolith with strict module boundaries before microservices.
 
-* **docs/adr/002-transactional-outbox.md** — Why outbox table + relay is used instead of direct in-memory/broker emits inside DB transactions.
+* **docs/adr/002-transactional-outbox-pattern.md** — Durable event delivery through the outbox and relay.
 
 * **docs/adr/003-double-entry-ledger-immutability.md** — Why ledger entries are append-only/reversals-only with integer minor units.
 
-* **docs/adr/004-orchestration-saga.md** — Why a centralized saga orchestrator is used for order fulfillment and compensation.
+* **docs/adr/004-orchestration-saga-over-choreography.md** — Centralized order fulfillment and compensation.
+* **docs/adr/005-rule-driven-approval-workflows.md** — Sequential approvals, transactional saga handoff, and append-only audit entries.

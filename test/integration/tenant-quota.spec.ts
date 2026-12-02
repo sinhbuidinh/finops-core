@@ -5,7 +5,10 @@ import { Pool } from 'pg';
 import { PLAN_QUOTAS } from '../../src/modules/tenant-quota/domain/quota-policy.js';
 import { PostgresQuotaAdapter } from '../../src/modules/tenant-quota/infrastructure/postgres-quota.adapter.js';
 import { RedisQuotaCache } from '../../src/modules/tenant-quota/infrastructure/redis-quota-cache.js';
-import { QuotaExceeded } from '../../src/modules/tenant-quota/application/quota.ports.js';
+import {
+  QuotaExceeded,
+  TenantMissing,
+} from '../../src/modules/tenant-quota/application/quota.ports.js';
 import {
   describeWithTestDatabase,
   testDatabaseUrl,
@@ -43,6 +46,49 @@ describeWithTestDatabase('tenant quota adapters', () => {
     await pool.end();
     await admin.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
     await admin.end();
+  });
+
+  it('returns tenant plans by ID and reports absent tenants', async () => {
+    await expect(quotas.findTenant('lookup')).resolves.toBeUndefined();
+    await quotas.createTenant('lookup', 'GROWTH');
+    await expect(quotas.findTenant('lookup')).resolves.toEqual({
+      id: 'lookup',
+      plan: 'GROWTH',
+    });
+  });
+
+  it('rejects quotas for a tenant missing from PostgreSQL', async () => {
+    await expect(quotas.checkOrder('missing-tenant')).rejects.toBeInstanceOf(
+      TenantMissing,
+    );
+  });
+
+  it('denies cached monthly and rate exhaustion without recording rate usage', async () => {
+    await quotas.createTenant('cache-denied', 'STARTER');
+    const cached = new RedisQuotaCache();
+    const isExhausted = vi.spyOn(cached, 'isExhausted').mockResolvedValue(true);
+    const adapter = new PostgresQuotaAdapter(pool, cached);
+
+    await expect(adapter.checkOrder('cache-denied')).rejects.toMatchObject({
+      code: 'MONTHLY_ORDER_QUOTA_EXCEEDED',
+    });
+    await expect(adapter.admitRequest('cache-denied')).resolves.toEqual({
+      allowed: false,
+      retryAfter: expect.any(Number),
+    });
+    expect(isExhausted).toHaveBeenNthCalledWith(
+      1,
+      expect.stringMatching(/^finops:quota:orders:/),
+    );
+    expect(isExhausted).toHaveBeenNthCalledWith(
+      2,
+      expect.stringMatching(/^finops:quota:rate:/),
+    );
+    const usage = await pool.query(
+      'SELECT used FROM quota_rate_windows WHERE bucket = $1',
+      ['tenant:cache-denied'],
+    );
+    expect(usage.rows).toEqual([]);
   });
 
   it('shares rate usage across instances, tenants and minute windows', async () => {

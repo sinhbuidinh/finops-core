@@ -11,7 +11,9 @@ We will implement the **Transactional Outbox Pattern**:
 1. Domain state mutations and outbox records (`outbox_events`) are written inside the **same database transaction**.
 2. A background relay worker polls pending outbox records using row-level locking (`FOR UPDATE SKIP LOCKED`), dispatches them to the queue/event bus, and marks them `PUBLISHED`.
 3. Failed deliveries retry with exponential backoff and transition to a `DEAD_LETTER` / failed state after max attempts for inspection and replay.
-4. Event consumers track processed `eventId` values so duplicate deliveries remain **idempotent**.
+4. Consumers that produce side effects must use `eventId` to make repeated deliveries idempotent.
+
+The relay dispatches to the application event bus. Fulfillment queues its own durable PostgreSQL jobs with the order or final approval transaction, and writes the fulfillment outcome to the outbox. See [ADR-005](005-rule-driven-approval-workflows.md) for the approval handoff.
 
 ## Alternatives Considered
 
