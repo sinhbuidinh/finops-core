@@ -93,6 +93,54 @@ describe('applyMigrations', () => {
     expect(release).toHaveBeenCalledOnce();
   });
 
+  it('rebuilds the public schema and replays migrations in one transaction', async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [] });
+    const { pool } = makePool(query);
+
+    await expect(
+      applyMigrations(
+        pool as never,
+        ['002_next.sql', '001_initial.sql'],
+        (file) => `SQL for ${file}`,
+        { refresh: true, log: vi.fn() },
+      ),
+    ).resolves.toEqual({ applied: 2, skipped: 0 });
+
+    expect(query.mock.calls.slice(1, -1)).toEqual([
+      ['BEGIN'],
+      ['DROP SCHEMA IF EXISTS public CASCADE'],
+      ['CREATE SCHEMA public'],
+      ['SET LOCAL search_path TO public'],
+      [expect.stringContaining('CREATE TABLE IF NOT EXISTS schema_migrations')],
+      ['SQL for 001_initial.sql'],
+      ['INSERT INTO schema_migrations (migration_name) VALUES ($1)', ['001_initial.sql']],
+      ['SQL for 002_next.sql'],
+      ['INSERT INTO schema_migrations (migration_name) VALUES ($1)', ['002_next.sql']],
+      ['COMMIT'],
+    ]);
+  });
+
+  it('rolls back the schema rebuild when a refresh migration fails', async () => {
+    const query = vi.fn(async (sql: string) => {
+      if (sql === 'BROKEN SQL') throw new Error('migration failed');
+      return { rows: [] };
+    });
+    const { pool, release } = makePool(query);
+
+    await expect(
+      applyMigrations(pool as never, ['001_initial.sql'], () => 'BROKEN SQL', {
+        refresh: true,
+        log: vi.fn(),
+      }),
+    ).rejects.toThrow('migration failed');
+
+    expect(query).toHaveBeenCalledWith('DROP SCHEMA IF EXISTS public CASCADE');
+    expect(query).toHaveBeenCalledWith('ROLLBACK');
+    expect(query).not.toHaveBeenCalledWith('COMMIT');
+    expect(query.mock.calls.at(-1)?.[0]).toContain('pg_advisory_unlock');
+    expect(release).toHaveBeenCalledOnce();
+  });
+
   it('baselines an existing database without executing migration SQL', async () => {
     const query = vi.fn().mockResolvedValue({ rows: [] });
     const { pool } = makePool(query);
