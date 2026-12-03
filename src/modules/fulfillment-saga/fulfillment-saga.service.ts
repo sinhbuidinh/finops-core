@@ -187,14 +187,4 @@ export class FulfillmentSagaService {
   private key(scope: string, tenantId: string, key: string, fingerprintPayload: string): IdempotencyKeyInput {
     return { scope: `${scope}:tenant:${tenantId}`, key, fingerprint: `${scope}:${fingerprintPayload}` };
   }
-
-  async start(input: Omit<FulfillmentContext, 'sagaId'> & { sagaId?: string }): Promise<{ sagaId: string }> {
-    const sagaId = input.sagaId ?? randomUUID();
-    await this.pool.query(
-      `INSERT INTO fulfillment_saga_jobs (saga_id, order_id, payload)
-       VALUES ($1, $2, $3) ON CONFLICT (saga_id) DO NOTHING`,
-      [sagaId, input.orderId, { ...input, sagaId }],
-    );
-    return { sagaId };
-  }
 }

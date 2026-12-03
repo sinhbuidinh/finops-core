@@ -77,7 +77,7 @@ describe('approval policy', () => {
       load([
         { ...config[0], parameters: { minorUnits: 100, currency: 'USD' } },
       ]),
-    ).toThrow('minorUnits');
+    ).toThrow('Invalid parameters for approval rule threshold');
   });
 
   it.each([

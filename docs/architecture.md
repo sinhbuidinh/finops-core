@@ -127,7 +127,7 @@ sequenceDiagram
 
 * **Inventory Reservation:** Use Optimistic Locking (version column) for low-to-moderate contention SKUs, or pessimistic row locking (SELECT ... FOR UPDATE) / atomic conditional updates (WHERE available_qty >= :qty) for hot SKUs.
 
-* **Quota & Rate Limiting:** Use atomic Redis operations (Lua script or pipeline with TTL) for real-time rate/quota checks, backed by PostgreSQL as the source of truth for subscription plans and billing periods.
+* **Quota & Rate Limiting:** PostgreSQL atomically updates rate windows and monthly order usage. Redis caches exhausted windows by tenant plan revision and falls back to PostgreSQL when unavailable.
 
 ### 3.5 Error Handling & Observability
 * **Domain / Application Errors:** Represent expected business failures explicitly (e.g., Result<T, DomainError> or typed domain exceptions mapped cleanly in an HTTP Exception Filter) rather than leaking raw ORM/driver errors.
@@ -198,7 +198,7 @@ docker compose exec -T api npm run test:inventory
 docker compose exec -T api npm run test:fulfillment-saga
 ```
 
-PostgreSQL-backed integration tests and the order flow e2e test are skipped unless `INVENTORY_TEST_DATABASE_URL` is set. When running inside Compose, set it to the test database using the `postgres` service hostname, credentials matching `DB_USER` and `DB_PASSWORD` in `.env`, and the test database name configured there (for example, `postgresql://<DB_USER>:<DB_PASSWORD>@postgres:5432/<TEST_DATABASE>`). Ensure that database exists before testing. Do not use the host-side `127.0.0.1` URL from `.env` inside the container. Supply the container URL for a test run without changing `.env`:
+PostgreSQL-backed integration tests and the order flow e2e test require `INVENTORY_TEST_DATABASE_URL`. When running inside Compose, use the `postgres` service hostname and the credentials for a dedicated test database. Create that database before testing. Set `QUOTA_TEST_REDIS_URL=redis://redis:6379` for the Redis integration scenarios. Supply the database URL for a test run without changing `.env`:
 
 ```sh
 docker compose exec -T \

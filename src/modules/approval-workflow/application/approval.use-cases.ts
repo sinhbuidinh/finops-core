@@ -91,7 +91,15 @@ export class StartWorkflowUseCase<Transaction> {
       if (!evaluator)
         throw new Error(`Unknown evaluator for approval rule ${id}`);
       ids.add(id);
-      const matches = evaluator.compile(parameters);
+      let matches: (order: ApprovalRuleContext) => boolean;
+      try {
+        matches = evaluator.compile(parameters);
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`Invalid parameters for approval rule ${id}: ${message}`, {
+          cause,
+        });
+      }
       return {
         id,
         matches: (order: ApprovalRuleContext) =>

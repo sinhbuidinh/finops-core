@@ -136,12 +136,4 @@ describe('FulfillmentSagaService', () => {
     else await expect(service.cancelOrder('tenant-1', 'order-1', 'key')).rejects.toThrow(ConflictException);
     expect(pool.connect).not.toHaveBeenCalled();
   });
-
-  it('starts a saga with a supplied or generated saga ID', async () => {
-    const { service, pool } = setup();
-    await expect(service.start({ ...payload, orderId: 'order-1', sagaId: 'saga-given' })).resolves.toEqual({ sagaId: 'saga-given' });
-    const generated = await service.start({ ...payload, orderId: 'order-2' });
-    expect(generated.sagaId).toBeTruthy();
-    expect(pool.query).toHaveBeenCalledTimes(2);
-  });
 });

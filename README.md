@@ -95,12 +95,15 @@ Approvers and tenant administrators can inspect workflows and decide orders in t
 ```sh
 npm run lint
 npm run typecheck
+npm run build
 npm run test:unit
-INVENTORY_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/finops_test npm run test:integration
-INVENTORY_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/finops_test npm run test:e2e
+export INVENTORY_TEST_DATABASE_URL=postgresql://postgres:postgres@localhost:5432/finops_test
+export QUOTA_TEST_REDIS_URL=redis://localhost:6379
+npm run test:integration
+npm run test:e2e
 ```
 
-Create the dedicated `finops_test` PostgreSQL database before running the database suites. The integration and E2E suites apply the needed migrations themselves. GitHub Actions provisions PostgreSQL and Redis and runs all four checks. [CI workflow](.github/workflows/ci.yml)
+Create the dedicated `finops_test` PostgreSQL database before running the database suites. The suites apply migrations in isolated schemas. `QUOTA_TEST_REDIS_URL` enables the integration scenarios that exercise the Redis quota cache. GitHub Actions provisions both services and runs these checks on pushes and pull requests. [CI workflow](.github/workflows/ci.yml)
 
 - [Architecture and test setup](docs/architecture.md)
 - [Architecture decision records](docs/adr)

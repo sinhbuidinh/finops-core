@@ -138,7 +138,22 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     await approve(2, firstKey).expect(409);
     expect((await jobs()).rowCount).toBe(0);
 
-    const results = await Promise.all([approve(2), approve(2)]);
+    const finalKey = randomUUID();
+    const complete = vi.spyOn(idempotency, 'complete')
+      .mockRejectedValueOnce(new Error('Approval response persistence failed'));
+    try {
+      await approve(2, finalKey).expect(500);
+    } finally {
+      complete.mockRestore();
+    }
+    expect((await jobs()).rowCount).toBe(0);
+    await expectPaymentHold(orderId, WalletPaymentHoldState.AUTHORIZED, '500');
+    await request(app.getHttpServer()).get(url).set(headers).expect(200).expect(({ body }) => {
+      expect(body).toMatchObject({ state: 'PENDING_APPROVAL', currentStep: 2 });
+      expect(body.audit).toHaveLength(2);
+    });
+
+    const results = await Promise.all([approve(2, finalKey), approve(2)]);
     expect(results.map((response) => response.status).sort((left, right) => left - right)).toEqual([200, 409]);
     const sagaId = results.find((response) => response.status === 200)?.body.sagaId;
     expect((await jobs()).rows).toEqual([{ saga_id: sagaId }]);
