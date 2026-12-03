@@ -1,8 +1,8 @@
+import { createTenantToken } from './helpers/tenant-token.js';
 import { TenantQuotaModule } from '../src/modules/tenant-quota/tenant-quota.module.js';
 import { PostgresQuotaAdapter } from '../src/modules/tenant-quota/infrastructure/postgres-quota.adapter.js';
 import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
-import { createHmac } from 'node:crypto';
 import request from 'supertest';
 import { App } from 'supertest/types.js';
 import { FulfillmentSagaService } from '../src/modules/fulfillment-saga/fulfillment-saga.service.js';
@@ -14,10 +14,11 @@ import type { SagaStep } from '../src/modules/fulfillment-saga/application/saga-
 import { TenantModule } from '../src/shared/infrastructure/tenant/tenant.module.js';
 import { AuthUserRepository } from '../src/shared/infrastructure/tenant/auth-user.repository.js';
 import { USER_ROLE } from '../src/shared/infrastructure/tenant/user-role.js';
+import { OrderState } from '../src/modules/fulfillment-saga/domain/order-state-machine.js';
 
 const testJwtSecret = 'test-only-secret-with-more-than-32-bytes';
-const tenantToken = createTenantToken('tenant-1');
-const multiTenantToken = createTenantToken(['tenant-1', 'tenant-2'], 'multi-user');
+const tenantToken = createTenantToken(testJwtSecret, 'tenant-1', 'e2e-user');
+const multiTenantToken = createTenantToken(testJwtSecret, ['tenant-1', 'tenant-2'], 'multi-user');
 
 describe('AppController (e2e)', () => {
   let app: INestApplication<App>;
@@ -45,13 +46,14 @@ describe('AppController (e2e)', () => {
 });
 
 describe('Orders HTTP (e2e)', () => {
+  type TestOrder = { id: string; tenantId: string; state: OrderState; sagaId: string };
   let app: INestApplication<App>;
-  const orders = new Map<string, { id: string; tenantId: string; state: string; sagaId: string }>();
+  const orders = new Map<string, TestOrder>();
   let reservedQuantity = 0;
   const service = {
     createOrder: vi.fn(async (input: { tenantId: string; quantity: number; payment: { id: string } }, _key: string) => {
       const id = `order-${orders.size + 1}`;
-      const order = { id, tenantId: input.tenantId, state: 'APPROVED', sagaId: `saga-${id}` };
+      const order: TestOrder = { id, tenantId: input.tenantId, state: OrderState.APPROVED, sagaId: `saga-${id}` };
       orders.set(id, order);
       const reserve: SagaStep<object, number> = {
         name: 'reserve', execute: async () => { reservedQuantity += input.quantity; return input.quantity; },
@@ -69,8 +71,8 @@ describe('Orders HTTP (e2e)', () => {
           quantity: input.quantity, payment: { id: input.payment.id, walletId: 'wallet-1', description: 'Order payment', amount: { minorUnits: '1', currency: 'USD' } },
         });
       }
-      catch { order.state = 'FAILED'; }
-      if (order.state !== 'FAILED') order.state = 'CONFIRMED';
+      catch { order.state = OrderState.FAILED; }
+      if (order.state !== OrderState.FAILED) order.state = OrderState.CONFIRMED;
       return accepted;
     }),
     getOrder: vi.fn(async (_tenantId: string, id: string) => {
@@ -78,7 +80,7 @@ describe('Orders HTTP (e2e)', () => {
       if (!order) throw new Error('Order not found');
       return order;
     }),
-    cancelOrder: vi.fn(async (_tenantId: string, id: string) => ({ id, state: 'CANCELLED' })),
+    cancelOrder: vi.fn(async (_tenantId: string, id: string) => ({ id, state: OrderState.CANCELLED })),
   };
 
   beforeEach(async () => {
@@ -108,9 +110,9 @@ describe('Orders HTTP (e2e)', () => {
     const created = await request(app.getHttpServer()).post('/orders').set('Authorization', `Bearer ${tenantToken}`).set('X-Tenant-Id', 'tenant-1').set('Idempotency-Key', 'happy-1')
       .send({ inventoryItemId: 'sku-1', quantity: 1, payment: { id: 'payment-1', lines: [] } })
       .expect(202);
-    expect(created.body.state).toBe('APPROVED');
+    expect(created.body.state).toBe(OrderState.APPROVED);
     await request(app.getHttpServer()).get(`/orders/${created.body.id}`).set('Authorization', `Bearer ${tenantToken}`).expect(200).expect(({ body }) => {
-      expect(body.state).toBe('CONFIRMED');
+      expect(body.state).toBe(OrderState.CONFIRMED);
     });
   });
 
@@ -147,16 +149,8 @@ describe('Orders HTTP (e2e)', () => {
       .send({ inventoryItemId: 'sku-1', quantity: 1, payment: { id: 'payment-fail', lines: [] } })
       .expect(202);
     await request(app.getHttpServer()).get(`/orders/${created.body.id}`).set('Authorization', `Bearer ${tenantToken}`).expect(200).expect(({ body }) => {
-      expect(body.state).toBe('FAILED');
+      expect(body.state).toBe(OrderState.FAILED);
     });
     expect(reservedQuantity).toBe(0);
   });
 });
-
-function createTenantToken(tenant: string | string[], subject = 'e2e-user'): string {
-  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
-  const tenantClaims = Array.isArray(tenant) ? { tenant_ids: tenant } : { tenant_id: tenant };
-  const payload = Buffer.from(JSON.stringify({ sub: subject, ...tenantClaims, exp: Math.floor(Date.now() / 1000) + 300 })).toString('base64url');
-  const signature = createHmac('sha256', testJwtSecret).update(`${header}.${payload}`).digest('base64url');
-  return `${header}.${payload}.${signature}`;
-}

@@ -3,8 +3,28 @@ import {
   DomainValidationError,
 } from '../../../shared/domain/domain-error.js';
 
-export type WorkflowState = 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
-export type ApprovalDecision = 'APPROVE' | 'REJECT';
+const MAX_APPROVAL_REASON_LENGTH = 1_000;
+
+export const WorkflowState = {
+  PENDING_APPROVAL: 'PENDING_APPROVAL',
+  APPROVED: 'APPROVED',
+  REJECTED: 'REJECTED',
+} as const;
+export type WorkflowState = (typeof WorkflowState)[keyof typeof WorkflowState];
+
+export const ApprovalDecision = {
+  APPROVE: 'APPROVE',
+  REJECT: 'REJECT',
+} as const;
+export type ApprovalDecision = (typeof ApprovalDecision)[keyof typeof ApprovalDecision];
+
+export const ApprovalAuditAction = {
+  START: 'START',
+  ...ApprovalDecision,
+} as const;
+export type ApprovalAuditAction = (typeof ApprovalAuditAction)[keyof typeof ApprovalAuditAction];
+
+export const WORKFLOW_DRAFT_STATE = 'DRAFT';
 
 export interface ApprovalStep {
   readonly number: number;
@@ -21,8 +41,8 @@ export interface WorkflowInstance {
 
 export interface AuditEntry {
   readonly actorId: string;
-  readonly action: 'START' | ApprovalDecision;
-  readonly fromState: 'DRAFT' | WorkflowState;
+  readonly action: ApprovalAuditAction;
+  readonly fromState: typeof WORKFLOW_DRAFT_STATE | WorkflowState;
   readonly toState: WorkflowState;
   readonly step: number | null;
   readonly reason: string;
@@ -41,10 +61,10 @@ export function parseApprovalCommand(input: unknown): ApprovalCommand {
     typeof step !== 'number' ||
     !Number.isSafeInteger(step) ||
     step < 1 ||
-    (decision !== 'APPROVE' && decision !== 'REJECT') ||
+    (decision !== ApprovalDecision.APPROVE && decision !== ApprovalDecision.REJECT) ||
     typeof reason !== 'string' ||
     !reason.trim() ||
-    reason.length > 1000 ||
+    reason.length > MAX_APPROVAL_REASON_LENGTH ||
     reason.includes('\0')
   ) {
     throw new DomainValidationError(
@@ -58,7 +78,7 @@ export function decide(
   workflow: WorkflowInstance,
   command: ApprovalCommand,
 ): WorkflowInstance {
-  if (workflow.state !== 'PENDING_APPROVAL') {
+  if (workflow.state !== WorkflowState.PENDING_APPROVAL) {
     throw new DomainConflictError('Approval workflow is already complete');
   }
   if (command.step !== workflow.currentStep) {
@@ -66,9 +86,9 @@ export function decide(
       'Decision must target the current approval step',
     );
   }
-  if (command.decision === 'REJECT')
-    return { ...workflow, state: 'REJECTED', currentStep: null };
+  if (command.decision === ApprovalDecision.REJECT)
+    return { ...workflow, state: WorkflowState.REJECTED, currentStep: null };
   if (command.step === workflow.steps.length)
-    return { ...workflow, state: 'APPROVED', currentStep: null };
+    return { ...workflow, state: WorkflowState.APPROVED, currentStep: null };
   return { ...workflow, currentStep: command.step + 1 };
 }

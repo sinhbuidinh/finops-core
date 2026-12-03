@@ -5,6 +5,9 @@ import {
   type ApprovalRuleEvaluator,
 } from '../domain/approval-rules.js';
 import {
+  ApprovalAuditAction,
+  WorkflowState,
+  WORKFLOW_DRAFT_STATE,
   decide,
   type ApprovalCommand,
   type ApprovalStep,
@@ -128,15 +131,15 @@ export class StartWorkflowUseCase<Transaction> {
     const workflow: WorkflowInstance = {
       orderId: input.orderId,
       tenantId: input.tenantId,
-      state: 'PENDING_APPROVAL',
+      state: WorkflowState.PENDING_APPROVAL,
       steps: input.steps,
       currentStep: 1,
     };
     await this.repository.insert(tx, workflow);
     await this.repository.append(tx, workflow.orderId, {
       actorId: input.actorId,
-      action: 'START',
-      fromState: 'DRAFT',
+      action: ApprovalAuditAction.START,
+      fromState: WORKFLOW_DRAFT_STATE,
       toState: workflow.state,
       step: null,
       reason: 'Order matched approval rules',

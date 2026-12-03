@@ -1,3 +1,4 @@
+import { isUniqueViolation } from '../database/postgres-error.js';
 import { ConflictException, Injectable, Inject, NotFoundException } from '@nestjs/common';
 import type { Pool, PoolClient } from 'pg';
 import { POSTGRES_POOL } from '../database/database.module.js';
@@ -125,9 +126,6 @@ function mapUser(row: UserRow): AuthUser {
   return { id: row.id, username: row.username, passwordHash: row.password_hash, role: row.role, active: row.active, tenantRoles };
 }
 function normalizeUsername(username: string): string { return username.trim().toLowerCase(); }
-function isUniqueViolation(error: unknown): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === '23505';
-}
 function isSuperAdminUniqueViolation(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'constraint' in error && error.constraint === 'auth_users_single_super_admin_idx';
 }

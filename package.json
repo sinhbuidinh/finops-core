@@ -23,6 +23,7 @@
     "lint": "oxlint --type-aware src/ test/",
     "typecheck": "tsc --noEmit --incremental false",
     "test": "vitest run",
+    "test:all": "vitest run --mode all",
     "test:unit": "vitest run --exclude \"test/integration/**\"",
     "test:integration": "vitest run test/integration",
     "test:tenant": "vitest run src/shared/infrastructure/tenant",

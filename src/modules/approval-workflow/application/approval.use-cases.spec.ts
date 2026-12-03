@@ -8,6 +8,7 @@ import {
   CurrencyRuleEvaluator,
   MetadataFlagRuleEvaluator,
 } from '../domain/approval-rules.js';
+import { ApprovalDecision } from '../domain/workflow-instance.js';
 
 const evaluatorProviders = [
   new AmountThresholdRuleEvaluator(),
@@ -149,7 +150,7 @@ describe('missing approval workflows', () => {
         tenantId: 'tenant-1',
         orderId: 'order-1',
         actorId: 'actor-1',
-        command: { step: 1, decision: 'APPROVE', reason: 'Reviewed' },
+        command: { step: 1, decision: ApprovalDecision.APPROVE, reason: 'Reviewed' },
       }),
     ).rejects.toThrow('Approval workflow not found');
     expect(lock).toHaveBeenCalledWith(null, 'tenant-1', 'order-1');

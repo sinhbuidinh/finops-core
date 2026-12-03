@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Pool } from 'pg';
 import { FulfillmentSaga } from '../../src/modules/fulfillment-saga/application/fulfillment-saga.js';
+import { OrderState } from '../../src/modules/fulfillment-saga/domain/order-state-machine.js';
 import { ReserveInventoryStep, SettleLedgerPaymentStep } from '../../src/modules/fulfillment-saga/application/saga-steps.js';
 import { LedgerPostingAdapter } from '../../src/modules/fulfillment-saga/infrastructure/ledger-posting.adapter.js';
 import { FulfillmentSagaWorker } from '../../src/modules/fulfillment-saga/infrastructure/fulfillment-saga.worker.js';
@@ -94,7 +95,7 @@ describeWithTestDatabase('fulfillment saga PostgreSQL recovery', () => {
       },
     };
     await pool.query('INSERT INTO fulfillment_saga_jobs (saga_id, order_id, payload) VALUES ($1, $2, $3)', [sagaId, orderId, payload]);
-    await pool.query(`INSERT INTO fulfillment_orders (id, tenant_id, state, saga_id, payload) VALUES ($1, $2, 'APPROVED', $3, $4)`, [orderId, prefix, sagaId, payload]);
+    await pool.query('INSERT INTO fulfillment_orders (id, tenant_id, state, saga_id, payload) VALUES ($1, $2, $3, $4, $5)', [orderId, prefix, OrderState.APPROVED, sagaId, payload]);
 
     await worker.runOnce();
     await expect(inventory.getItem(prefix, `${prefix}-sku`)).resolves.toMatchObject({ reservedQty: 0, availableQty: 4 });
@@ -109,6 +110,6 @@ describeWithTestDatabase('fulfillment saga PostgreSQL recovery', () => {
     const entryCount = await pool.query('SELECT count(*)::int AS count FROM journal_entries WHERE entry_id = $1', [entryId]);
     expect(entryCount.rows[0]?.count).toBe(1);
     const order = await pool.query('SELECT state FROM fulfillment_orders WHERE id = $1', [orderId]);
-    expect(order.rows[0]?.state).toBe('CONFIRMED');
+    expect(order.rows[0]?.state).toBe(OrderState.CONFIRMED);
   });
 });

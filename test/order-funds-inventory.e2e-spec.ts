@@ -1,6 +1,7 @@
+import { createTenantToken } from './helpers/tenant-token.js';
 import { Test, type TestingModule } from '@nestjs/testing';
 import type { INestApplication } from '@nestjs/common';
-import { createHmac, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import request from 'supertest';
@@ -14,10 +15,17 @@ import type { LedgerPostingAdapter } from '../src/modules/fulfillment-saga/infra
 import { USER_ROLE } from '../src/shared/infrastructure/tenant/user-role.js';
 import type { IdempotencyStore } from '../src/shared/infrastructure/idempotency/idempotency-store.js';
 import { describeWithTestDatabase, testDatabaseUrl } from './helpers/test-database.js';
+import {
+  ApprovalAuditAction,
+  ApprovalDecision,
+  WorkflowState,
+  WORKFLOW_DRAFT_STATE,
+} from '../src/modules/approval-workflow/domain/workflow-instance.js';
+
 const testJwtSecret = 'order-flow-e2e-secret-with-more-than-32-bytes';
 const tenantId = `order-flow-${randomUUID()}`;
 const testUserId = randomUUID();
-const tenantToken = createTenantToken(tenantId, testUserId);
+const tenantToken = createTenantToken(testJwtSecret, tenantId, testUserId);
 const otherUserId = randomUUID();
 const superAdminId = randomUUID();
 const approverId = randomUUID();
@@ -31,6 +39,8 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
   let worker: { runOnce(): Promise<void> };
   let idempotency: IdempotencyStore;
   let ledgerPosting: LedgerPostingAdapter;
+  let previousAuditId: string;
+  let expectedAuditActions: ApprovalAuditAction[];
 
   beforeAll(async () => {
     process.env.AUTH_JWT_SECRET = testJwtSecret;
@@ -91,6 +101,19 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
 
   beforeEach(async () => {
     await migrationPool.query('DELETE FROM quota_rate_windows WHERE bucket = $1', [`tenant:${tenantId}`]);
+    const { rows } = await migrationPool.query<{ id: string }>(
+      'SELECT COALESCE(MAX(id), 0) AS id FROM approval_audit_entries',
+    );
+    previousAuditId = rows[0].id;
+    expectedAuditActions = [];
+  });
+
+  afterEach(async () => {
+    const { rows } = await migrationPool.query<{ action: ApprovalAuditAction }>(
+      'SELECT action FROM approval_audit_entries WHERE id > $1 ORDER BY id',
+      [previousAuditId],
+    );
+    expect(rows.map(({ action }) => action)).toEqual(expectedAuditActions);
   });
 
   afterAll(async () => {
@@ -102,6 +125,7 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
   });
 
   it('audits sequential approvals and enqueues exactly one saga at the final decision', async () => {
+    expectedAuditActions = [ApprovalAuditAction.START, ApprovalAuditAction.APPROVE, ApprovalAuditAction.APPROVE];
     const walletId = await createWallet();
     const itemId = `sku-${randomUUID()}`;
     await fundWallet(walletId, '2000');
@@ -110,14 +134,23 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     const created = await request(app.getHttpServer()).post('/orders').set(authHeaders())
       .set('Idempotency-Key', randomUUID()).send(input).expect(202);
     const orderId = created.body.id as string;
-    expect(created.body).toMatchObject({ state: 'PENDING_APPROVAL', sagaId: null });
+    expect(created.body).toMatchObject({ state: OrderState.PENDING_APPROVAL, sagaId: null });
     await expectPaymentHold(orderId, WalletPaymentHoldState.AUTHORIZED, '500');
     await expectInventory(itemId, { availableQty: 3, reservedQty: 0 });
     const jobs = () => migrationPool.query('SELECT saga_id FROM fulfillment_saga_jobs WHERE order_id = $1', [orderId]);
     expect((await jobs()).rowCount).toBe(0);
 
     const url = `/approvals/${orderId}`;
-    const headers = authHeaders(createTenantToken(tenantId, approverId));
+    const headers = authHeaders(createTenantToken(testJwtSecret, tenantId, approverId));
+    const startEntry = {
+      actorId: testUserId,
+      action: ApprovalAuditAction.START,
+      fromState: WORKFLOW_DRAFT_STATE,
+      toState: WorkflowState.PENDING_APPROVAL,
+      step: null,
+      reason: 'Order matched approval rules',
+      timestamp: expect.any(String),
+    };
     await request(app.getHttpServer()).get(url).expect(401);
     await request(app.getHttpServer()).get(url).set(authHeaders()).expect(403);
     await request(app.getHttpServer()).get(url).set({ ...headers, 'X-Tenant-Id': otherTenantId }).expect(404);
@@ -125,15 +158,16 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
       expect(body).toMatchObject({ currentStep: 1, steps: [
         { number: 1, ruleId: 'manual-review' }, { number: 2, ruleId: 'finance-review' },
       ] });
+      expect(body.audit).toEqual([startEntry]);
     });
     const approve = (step: number, key = randomUUID() as string) => request(app.getHttpServer()).post(`${url}/decisions`)
-      .set(headers).set('Idempotency-Key', key).send({ step, decision: 'APPROVE', reason: 'Policy requirements met' });
+      .set(headers).set('Idempotency-Key', key).send({ step, decision: ApprovalDecision.APPROVE, reason: 'Policy requirements met' });
     await request(app.getHttpServer()).post(`${url}/decisions`).set(headers)
-      .set('Idempotency-Key', randomUUID()).send({ decision: 'APPROVE' }).expect(400);
+      .set('Idempotency-Key', randomUUID()).send({ decision: ApprovalDecision.APPROVE }).expect(400);
     await approve(2).expect(409);
     const firstKey = randomUUID();
     const first = await approve(1, firstKey).expect(200);
-    expect(first.body).toMatchObject({ state: 'PENDING_APPROVAL', currentStep: 2, sagaId: null });
+    expect(first.body).toMatchObject({ state: WorkflowState.PENDING_APPROVAL, currentStep: 2, sagaId: null });
     await approve(1, firstKey).expect(200, first.body);
     await approve(2, firstKey).expect(409);
     expect((await jobs()).rowCount).toBe(0);
@@ -149,7 +183,7 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     expect((await jobs()).rowCount).toBe(0);
     await expectPaymentHold(orderId, WalletPaymentHoldState.AUTHORIZED, '500');
     await request(app.getHttpServer()).get(url).set(headers).expect(200).expect(({ body }) => {
-      expect(body).toMatchObject({ state: 'PENDING_APPROVAL', currentStep: 2 });
+      expect(body).toMatchObject({ state: WorkflowState.PENDING_APPROVAL, currentStep: 2 });
       expect(body.audit).toHaveLength(2);
     });
 
@@ -159,9 +193,9 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     expect((await jobs()).rows).toEqual([{ saga_id: sagaId }]);
     await request(app.getHttpServer()).get(url).set(headers).expect(200).expect(({ body }) => {
       expect(body.audit).toEqual([
-        expect.objectContaining({ actorId: testUserId, action: 'START', fromState: 'DRAFT', toState: 'PENDING_APPROVAL', timestamp: expect.any(String) }),
-        expect.objectContaining({ actorId: approverId, action: 'APPROVE', step: 1, toState: 'PENDING_APPROVAL' }),
-        expect.objectContaining({ actorId: approverId, action: 'APPROVE', step: 2, toState: 'APPROVED', reason: 'Policy requirements met' }),
+        startEntry,
+        expect.objectContaining({ actorId: approverId, action: ApprovalAuditAction.APPROVE, step: 1, toState: WorkflowState.PENDING_APPROVAL }),
+        expect.objectContaining({ actorId: approverId, action: ApprovalAuditAction.APPROVE, step: 2, toState: WorkflowState.APPROVED, reason: 'Policy requirements met' }),
       ]);
     });
     await expectOrderState(orderId, OrderState.CONFIRMED);
@@ -169,6 +203,7 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
   });
 
   it('rejects an order, releases its hold and protects the audit rows from mutation', async () => {
+    expectedAuditActions = [ApprovalAuditAction.START, ApprovalAuditAction.REJECT];
     const walletId = await createWallet();
     const itemId = `sku-${randomUUID()}`;
     await fundWallet(walletId, '1000');
@@ -177,10 +212,10 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     const created = await request(app.getHttpServer()).post('/orders').set(authHeaders())
       .set('Idempotency-Key', randomUUID()).send(input).expect(202);
     const orderId = created.body.id as string;
-    const headers = authHeaders(createTenantToken(tenantId, approverId));
+    const headers = authHeaders(createTenantToken(testJwtSecret, tenantId, approverId));
     await request(app.getHttpServer()).post(`/approvals/${orderId}/decisions`).set(headers)
-      .set('Idempotency-Key', randomUUID()).send({ step: 1, decision: 'REJECT', reason: 'Policy exception denied' })
-      .expect(200).expect(({ body }) => expect(body).toMatchObject({ state: 'REJECTED', currentStep: null }));
+      .set('Idempotency-Key', randomUUID()).send({ step: 1, decision: ApprovalDecision.REJECT, reason: 'Policy exception denied' })
+      .expect(200).expect(({ body }) => expect(body).toMatchObject({ state: WorkflowState.REJECTED, currentStep: null }));
     await expectOrderState(orderId, OrderState.REJECTED);
     await expectPaymentHold(orderId, WalletPaymentHoldState.RELEASED, '500');
     await expectWalletBalance(walletId, '1000');
@@ -193,7 +228,15 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     ]) await expect(migrationPool.query(sql)).rejects.toThrow('Approval audit entries are append-only');
     await request(app.getHttpServer()).get(`/approvals/${orderId}`).set(headers).expect(200).expect(({ body }) => {
       expect(body.audit).toHaveLength(2);
-      expect(body.audit[1]).toMatchObject({ action: 'REJECT', toState: 'REJECTED', reason: 'Policy exception denied' });
+      expect(body.audit[1]).toEqual({
+        actorId: approverId,
+        action: ApprovalAuditAction.REJECT,
+        fromState: WorkflowState.PENDING_APPROVAL,
+        toState: WorkflowState.REJECTED,
+        step: 1,
+        reason: 'Policy exception denied',
+        timestamp: expect.any(String),
+      });
     });
   });
 
@@ -202,7 +245,10 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     const itemId = `sku-${randomUUID()}`;
     await createItem(itemId, 4);
 
-    const body = orderBody(itemId, walletId, 2, '1000');
+    const body = {
+      ...orderBody(itemId, walletId, 2, '1000'),
+      metadata: { manualReview: true },
+    };
     await request(app.getHttpServer()).post('/orders').set(authHeaders()).set('Idempotency-Key', randomUUID())
       .send(body).expect(409)
       .expect(({ body }) => expect(body.code).toBe('INSUFFICIENT_WALLET_BALANCE'));
@@ -339,7 +385,7 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     await fundWallet(walletId, '2000');
 
     await request(app.getHttpServer()).post('/orders')
-      .set(authHeaders(createTenantToken(tenantId, otherUserId)))
+      .set(authHeaders(createTenantToken(testJwtSecret, tenantId, otherUserId)))
       .set('Idempotency-Key', randomUUID())
       .send({ ...orderBody(itemId, walletId, 2, '500'), actorUserId: testUserId }).expect(404);
 
@@ -401,7 +447,7 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
   });
 
   it('applies plan limits and preserves order replays after monthly exhaustion', async () => {
-    const platformHeaders = { Authorization: `Bearer ${createTenantToken(tenantId, superAdminId)}` };
+    const platformHeaders = { Authorization: `Bearer ${createTenantToken(testJwtSecret, tenantId, superAdminId)}` };
     const adminPath = `/admin/tenants/${tenantId}/plan`;
     const newTenant = `tenant-${randomUUID()}`;
     await request(app.getHttpServer()).post('/admin/tenants').send({ id: newTenant }).expect(401);
@@ -524,10 +570,3 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     });
   }
 });
-
-function createTenantToken(tenant: string, subject = 'order-flow-user'): string {
-  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
-  const payload = Buffer.from(JSON.stringify({ sub: subject, tenant_id: tenant, exp: Math.floor(Date.now() / 1000) + 300 })).toString('base64url');
-  const signature = createHmac('sha256', testJwtSecret).update(`${header}.${payload}`).digest('base64url');
-  return `${header}.${payload}.${signature}`;
-}

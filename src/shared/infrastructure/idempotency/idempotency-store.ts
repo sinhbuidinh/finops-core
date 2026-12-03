@@ -3,6 +3,8 @@ import { Inject, Injectable } from '@nestjs/common';
 import type { Pool } from 'pg';
 import { POSTGRES_POOL } from '../database/database.module.js';
 
+const DEFAULT_TTL_MS = 24 * 60 * 60 * 1_000;
+
 export type IdempotencyAcquireResult =
   | { readonly kind: 'acquired'; readonly ownerToken: string }
   | { readonly kind: 'in_progress'; readonly leaseExpiresAt: Date }
@@ -27,7 +29,7 @@ export class IdempotencyStore {
     input: IdempotencyKeyInput,
     options: { ttlMs?: number; leaseMs?: number } = {},
   ): Promise<IdempotencyAcquireResult> {
-    const ttlMs = options.ttlMs ?? 24 * 60 * 60 * 1000;
+    const ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
     const leaseMs = options.leaseMs ?? 60_000;
     const ownerToken = randomUUID();
     const inserted = await this.pool.query<{ owner_token: string }>(
@@ -87,7 +89,7 @@ export class IdempotencyStore {
     ownerToken: string,
     responseStatus: number,
     responseBody: unknown,
-    ttlMs = 24 * 60 * 60 * 1000,
+    ttlMs = DEFAULT_TTL_MS,
     executor: Pick<Pool, 'query'> = this.pool,
   ): Promise<void> {
     const result = await executor.query(

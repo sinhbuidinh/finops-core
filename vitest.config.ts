@@ -8,11 +8,9 @@ export default defineConfig(({ mode }) => ({
     globals: true,
     root: './',
     include:
-      mode === 'coverage'
+      mode === 'coverage' || mode === 'all'
         ? ['**/*.spec.ts', 'test/**/*.e2e-spec.ts']
         : ['**/*.spec.ts'],
-    // PostgreSQL integration suites apply migrations to the same test database.
-    fileParallelism: false,
     coverage: {
       include: process.env.COVERAGE_FILES
         ? (JSON.parse(process.env.COVERAGE_FILES) as string[])

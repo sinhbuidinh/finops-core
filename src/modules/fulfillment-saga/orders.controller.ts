@@ -1,3 +1,4 @@
+import { IDEMPOTENCY_KEY_HEADER } from '../../shared/infrastructure/idempotency/idempotency-header.js';
 import { QuotaGuard, RequireQuota } from '../tenant-quota/presentation/quota.guard.js';
 import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Post, Req, UnauthorizedException, UseGuards } from '@nestjs/common';
 import type { Request } from 'express';
@@ -14,7 +15,7 @@ export class OrdersController {
 
   @Post()
   @HttpCode(HttpStatus.ACCEPTED)
-  create(@CurrentTenantId() tenantId: string, @Headers('idempotency-key') key: string, @Body() body: {
+  create(@CurrentTenantId() tenantId: string, @Headers(IDEMPOTENCY_KEY_HEADER) key: string, @Body() body: {
     inventoryItemId: string;
     quantity: number;
     payment: FulfillmentContext['payment'];
@@ -30,7 +31,7 @@ export class OrdersController {
 
   @Post(':id/cancel')
   @HttpCode(HttpStatus.OK)
-  cancel(@CurrentTenantId() tenantId: string, @Param('id') id: string, @Headers('idempotency-key') key: string) {
+  cancel(@CurrentTenantId() tenantId: string, @Param('id') id: string, @Headers(IDEMPOTENCY_KEY_HEADER) key: string) {
     return this.orders.cancelOrder(tenantId, id, key);
   }
 }

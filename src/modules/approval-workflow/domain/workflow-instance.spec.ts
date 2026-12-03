@@ -1,4 +1,6 @@
 import {
+  ApprovalDecision,
+  WorkflowState,
   decide,
   parseApprovalCommand,
   type WorkflowInstance,
@@ -7,14 +9,14 @@ import {
 const pending: WorkflowInstance = {
   tenantId: 'tenant-1',
   orderId: 'order-1',
-  state: 'PENDING_APPROVAL',
+  state: WorkflowState.PENDING_APPROVAL,
   steps: [
     { number: 1, ruleId: 'risk' },
     { number: 2, ruleId: 'amount' },
   ],
   currentStep: 1,
 };
-const approve = { step: 1, decision: 'APPROVE', reason: 'Reviewed' } as const;
+const approve = { step: 1, decision: ApprovalDecision.APPROVE, reason: 'Reviewed' } as const;
 
 describe('approval decisions', () => {
   it.each([
@@ -47,16 +49,16 @@ describe('approval decisions', () => {
     const complete = decide(intermediate, { ...approve, step: 2 });
     expect(complete).toEqual({
       ...pending,
-      state: 'APPROVED',
+      state: WorkflowState.APPROVED,
       currentStep: null,
     });
     expect(() => decide(complete, approve)).toThrow('already complete');
   });
 
   it('ends the workflow on rejection even when another step remains', () => {
-    expect(decide(pending, { ...approve, decision: 'REJECT' })).toEqual({
+    expect(decide(pending, { ...approve, decision: ApprovalDecision.REJECT })).toEqual({
       ...pending,
-      state: 'REJECTED',
+      state: WorkflowState.REJECTED,
       currentStep: null,
     });
   });

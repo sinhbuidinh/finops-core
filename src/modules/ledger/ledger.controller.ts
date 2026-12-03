@@ -1,3 +1,4 @@
+import { IDEMPOTENCY_KEY_HEADER } from '../../shared/infrastructure/idempotency/idempotency-header.js';
 import { QuotaGuard, RequireQuota } from '../tenant-quota/presentation/quota.guard.js';
 import {
   BadRequestException,
@@ -29,7 +30,7 @@ export class LedgerController {
   constructor(private readonly ledger: LedgerService) {}
 
   @Post('entries')
-  postEntry(@CurrentTenantId() tenantId: string, @Body() body: unknown, @Headers('idempotency-key') key?: string, @Req() request?: Request) {
+  postEntry(@CurrentTenantId() tenantId: string, @Body() body: unknown, @Headers(IDEMPOTENCY_KEY_HEADER) key?: string, @Req() request?: Request) {
     requireFinanceRole(request, 'Direct journal posting');
     return this.ledger.post(parseEntry(body), requireIdempotencyKey(key), tenantId);
   }
@@ -57,7 +58,7 @@ export class LedgerController {
     @CurrentTenantId() tenantId: string,
     @Param('entryId') entryId: string,
     @Body() body: unknown,
-    @Headers('idempotency-key') key?: string,
+    @Headers(IDEMPOTENCY_KEY_HEADER) key?: string,
     @Req() request?: Request,
   ) {
     requireFinanceRole(request, 'Journal reversal');

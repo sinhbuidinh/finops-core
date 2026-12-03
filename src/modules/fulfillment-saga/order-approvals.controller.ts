@@ -1,3 +1,4 @@
+import { IDEMPOTENCY_KEY_HEADER } from '../../shared/infrastructure/idempotency/idempotency-header.js';
 import {
   Body,
   Controller,
@@ -58,7 +59,7 @@ export class OrderApprovalsController {
   decide(
     @CurrentTenantId() tenantId: string,
     @Param('id', new ParseUUIDPipe({ version: '4' })) id: string,
-    @Headers('idempotency-key') key: string,
+    @Headers(IDEMPOTENCY_KEY_HEADER) key: string,
     @Body() body: unknown,
     @Req() request: Request,
   ) {

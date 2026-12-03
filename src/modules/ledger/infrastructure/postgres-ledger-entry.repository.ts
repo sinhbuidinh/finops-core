@@ -1,3 +1,4 @@
+import { hasSqlState, isUniqueViolation } from '../../../shared/infrastructure/database/postgres-error.js';
 import { randomUUID } from 'node:crypto';
 import { Inject, Injectable } from '@nestjs/common';
 import { DomainConflictError, DomainNotFoundError, DomainValidationError } from '../../../shared/domain/domain-error.js';
@@ -448,11 +449,3 @@ const ENTRY_SELECT = `SELECT entry.entry_id, entry.description, entry.posted_at,
          'amount_minor', line.amount_minor_units::text, 'currency', line.currency, 'memo', line.memo
        ) ORDER BY line.line_number) FROM journal_entry_lines line WHERE line.entry_id = entry.entry_id), '[]'::json) AS lines
   FROM journal_entries entry`;
-
-function isUniqueViolation(error: unknown): boolean {
-  return hasSqlState(error, '23505');
-}
-
-function hasSqlState(error: unknown, code: string): boolean {
-  return typeof error === 'object' && error !== null && 'code' in error && error.code === code;
-}

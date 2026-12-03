@@ -190,6 +190,10 @@ Run the full unit and integration test suite in the API container:
 docker compose exec -T api npm test
 ```
 
+Run unit, integration, and end-to-end test files together with `npm run test:all`.
+Vitest runs files in parallel, and each PostgreSQL-backed suite uses its own
+temporary schema. Use the database and Redis settings below to enable those tests.
+
 Run focused suites using the package scripts:
 
 ```sh

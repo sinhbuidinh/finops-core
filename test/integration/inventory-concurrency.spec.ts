@@ -8,13 +8,16 @@ import { PostgresInventoryRepository } from '../../src/modules/inventory/infrast
 import { describeWithTestDatabase, testDatabaseUrl } from '../helpers/test-database.js';
 
 describeWithTestDatabase('inventory PostgreSQL concurrency', () => {
-  const pool = new Pool({ connectionString: testDatabaseUrl, max: 20 });
+  const schema = `inventory_it_${randomUUID().replaceAll('-', '')}`;
+  const adminPool = new Pool({ connectionString: testDatabaseUrl });
+  const pool = new Pool({ connectionString: testDatabaseUrl, options: `-c search_path=${schema}`, max: 20 });
   const repository = new PostgresInventoryRepository(pool);
   const tenantId = `tenant-${randomUUID()}`;
   const otherTenantId = `tenant-${randomUUID()}`;
   const itemId = `concurrency-${randomUUID()}`;
 
   beforeAll(async () => {
+    await adminPool.query(`CREATE SCHEMA ${schema}`);
     for (const migration of ['003_inventory.sql', '006_idempotent_stock_reservations.sql', '007_tenant_scoped_inventory.sql']) {
       await pool.query(readFileSync(join(process.cwd(), 'src/shared/infrastructure/database/migrations', migration), 'utf8'));
     }
@@ -22,9 +25,12 @@ describeWithTestDatabase('inventory PostgreSQL concurrency', () => {
   });
 
   afterAll(async () => {
-    await pool.query('DELETE FROM stock_reservations WHERE tenant_id = $1 AND item_id = $2', [tenantId, itemId]);
-    await pool.query('DELETE FROM inventory_items WHERE tenant_id = $1 AND item_id = $2', [tenantId, itemId]);
-    await pool.end();
+    try {
+      await pool.end();
+      await adminPool.query(`DROP SCHEMA IF EXISTS ${schema} CASCADE`);
+    } finally {
+      await adminPool.end();
+    }
   });
 
   it('does not oversell when simultaneous reservations compete for the last units', async () => {
@@ -53,8 +59,5 @@ describeWithTestDatabase('inventory PostgreSQL concurrency', () => {
     await expect(repository.reserve(otherTenantId, 'missing-for-this-tenant', 1)).rejects.toThrow('Inventory item not found');
 
     await repository.release(tenantId, reservation.id);
-    await pool.query('DELETE FROM stock_reservations WHERE tenant_id = $1 AND reservation_id = $2', [tenantId, reservation.id]);
-    await pool.query('DELETE FROM inventory_items WHERE tenant_id = $1 AND item_id = $2', [tenantId, sharedSku]);
-    await pool.query('DELETE FROM inventory_items WHERE tenant_id = $1 AND item_id = $2', [otherTenantId, sharedSku]);
   });
 });

@@ -1,3 +1,4 @@
+import { inPostgresTransaction } from '../../shared/infrastructure/database/postgres-transaction.js';
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
@@ -11,6 +12,8 @@ import { SagaJobState } from './application/saga-job-state.js';
 import { OrderState, OrderStateMachine } from './domain/order-state-machine.js';
 import { StartWorkflowUseCase, SubmitApprovalDecisionUseCase } from '../approval-workflow/application/approval.use-cases.js';
 import type { ApprovalCommand } from '../approval-workflow/domain/workflow-instance.js';
+
+const IDEMPOTENCY_KEY_REQUIRED = 'Idempotency-Key header is required';
 
 type OrderInput = Pick<FulfillmentContext, 'tenantId' | 'inventoryItemId' | 'quantity' | 'payment'> & {
   metadata?: Record<string, boolean>;
@@ -26,7 +29,7 @@ export class FulfillmentSagaService {
   ) {}
 
   async createOrder(input: OrderInput, key: string, actorUserId: string) {
-    if (!key?.trim()) throw new BadRequestException('Idempotency-Key header is required');
+    if (!key?.trim()) throw new BadRequestException(IDEMPOTENCY_KEY_REQUIRED);
     const paymentFields = input.payment && typeof input.payment === 'object' ? Object.keys(input.payment) : [];
     const minorUnits: unknown = input.payment?.amount?.minorUnits;
     const validAmount = typeof minorUnits === 'string' ? /^\d+$/.test(minorUnits)
@@ -62,15 +65,11 @@ export class FulfillmentSagaService {
       payment: { ...input.payment, postedAt: input.payment.postedAt ?? new Date().toISOString() },
     };
     const idem = this.key('orders:create', input.tenantId, key, JSON.stringify(input));
-    const claim = await this.idempotency.acquire(idem);
+    const claim = await this.acquireIdempotency(idem);
     if (claim.kind === 'completed') return claim.responseBody;
-    if (claim.kind === 'in_progress') throw new ConflictException('Request with this Idempotency-Key is in progress');
-    if (claim.kind === 'key_reused') throw new ConflictException('Idempotency-Key was already used with a different request');
     try {
       await this.quotaReader.checkOrder(input.tenantId);
-      const client = await this.pool.connect();
-      try {
-        await client.query('BEGIN');
+      await inPostgresTransaction(this.pool, async (client) => {
         await this.quotaUsage.consumeOrder(client, input.tenantId, amount);
         await client.query(`INSERT INTO fulfillment_orders (id, tenant_id, state, saga_id, payload) VALUES ($1, $2, $3, $4, $5)`, [id, input.tenantId, state, sagaId, persistedInput]);
         await this.ledger.authorizeOrderPayment(client, {
@@ -83,9 +82,7 @@ export class FulfillmentSagaService {
           await this.startWorkflow.execute(client, { orderId: id, tenantId: input.tenantId, actorId: actorUserId, steps });
         }
         await this.idempotency.complete(idem, claim.ownerToken, 202, response, undefined, client);
-        await client.query('COMMIT');
-      } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; }
-      finally { client.release(); }
+      });
       return response;
     } catch (error) {
       await this.idempotency.release(idem, claim.ownerToken).catch(() => undefined);
@@ -104,16 +101,12 @@ export class FulfillmentSagaService {
   }
 
   async decideApproval(tenantId: string, id: string, actorId: string, command: ApprovalCommand, key: string) {
-    if (!key?.trim()) throw new BadRequestException('Idempotency-Key header is required');
+    if (!key?.trim()) throw new BadRequestException(IDEMPOTENCY_KEY_REQUIRED);
     const idem = this.key(`approvals:${id}:decisions`, tenantId, key, JSON.stringify({ actorId, ...command }));
-    const claim = await this.idempotency.acquire(idem);
+    const claim = await this.acquireIdempotency(idem);
     if (claim.kind === 'completed') return claim.responseBody;
-    if (claim.kind === 'in_progress') throw new ConflictException('Request with this Idempotency-Key is in progress');
-    if (claim.kind === 'key_reused') throw new ConflictException('Idempotency-Key was already used with a different request');
     try {
-      const client = await this.pool.connect();
-      try {
-        await client.query('BEGIN');
+      return await inPostgresTransaction(this.pool, async (client) => {
         const workflow = await this.submitDecision.execute(client, { tenantId, orderId: id, actorId, command });
         const sagaId = workflow.state === OrderState.APPROVED ? randomUUID() : null;
         if (workflow.state !== OrderState.PENDING_APPROVAL) {
@@ -129,14 +122,8 @@ export class FulfillmentSagaService {
         }
         const response = { ...workflow, sagaId };
         await this.idempotency.complete(idem, claim.ownerToken, 200, response, undefined, client);
-        await client.query('COMMIT');
         return response;
-      } catch (error) {
-        await client.query('ROLLBACK').catch(() => undefined);
-        throw error;
-      } finally {
-        client.release();
-      }
+      });
     } catch (error) {
       await this.idempotency.release(idem, claim.ownerToken).catch(() => undefined);
       throw error;
@@ -158,30 +145,30 @@ export class FulfillmentSagaService {
   }
 
   async cancelOrder(tenantId: string, id: string, key: string) {
-    if (!key?.trim()) throw new BadRequestException('Idempotency-Key header is required');
+    if (!key?.trim()) throw new BadRequestException(IDEMPOTENCY_KEY_REQUIRED);
     const idem = this.key(`orders:${id}:cancel`, tenantId, key, id);
-    const claim = await this.idempotency.acquire(idem);
+    const claim = await this.acquireIdempotency(idem);
     if (claim.kind === 'completed') return claim.responseBody;
-    if (claim.kind === 'in_progress') throw new ConflictException('Request with this Idempotency-Key is in progress');
-    if (claim.kind === 'key_reused') throw new ConflictException('Idempotency-Key was already used with a different request');
     try {
-      const client = await this.pool.connect();
-      let response: { id: string; state: string };
-      try {
-        await client.query('BEGIN');
+      return await inPostgresTransaction(this.pool, async (client) => {
         const result = await client.query<{ id: string; state: string; saga_id: string }>(`SELECT id, state, saga_id FROM fulfillment_orders WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, id]);
         const order = result.rows[0];
         if (!order) throw new NotFoundException('Order not found');
         if (order.state !== OrderState.APPROVED) throw new ConflictException(`Order cannot be cancelled from ${order.state}`);
         await client.query(`UPDATE fulfillment_orders SET state = $2, updated_at = now() WHERE id = $1`, [id, OrderState.CANCELLED]);
         await client.query(`UPDATE fulfillment_saga_jobs SET state = '${SagaJobState.FAILED}', last_error = 'Order cancelled', completed_at = now() WHERE saga_id = $1 AND state = '${SagaJobState.PENDING}'`, [order.saga_id]);
-        response = { id, state: OrderState.CANCELLED };
+        const response = { id, state: OrderState.CANCELLED };
         await this.idempotency.complete(idem, claim.ownerToken, 200, response, undefined, client);
-        await client.query('COMMIT');
-      } catch (error) { await client.query('ROLLBACK').catch(() => undefined); throw error; }
-      finally { client.release(); }
-      return response;
+        return response;
+      });
     } catch (error) { await this.idempotency.release(idem, claim.ownerToken).catch(() => undefined); throw error; }
+  }
+
+  private async acquireIdempotency(idem: IdempotencyKeyInput) {
+    const claim = await this.idempotency.acquire(idem);
+    if (claim.kind === 'in_progress') throw new ConflictException('Request with this Idempotency-Key is in progress');
+    if (claim.kind === 'key_reused') throw new ConflictException('Idempotency-Key was already used with a different request');
+    return claim;
   }
 
   private key(scope: string, tenantId: string, key: string, fingerprintPayload: string): IdempotencyKeyInput {
