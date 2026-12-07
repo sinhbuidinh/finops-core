@@ -1,7 +1,8 @@
+import { configureApp } from '../../../common/configure-app.js';
+import { useHttpFlow } from '../../../../test/helpers/http-flow.js';
 import { QuotaGuard } from '../../../modules/tenant-quota/presentation/quota.guard.js';
 import { Test } from '@nestjs/testing';
 import type { INestApplication } from '@nestjs/common';
-import request from 'supertest';
 import type { App } from 'supertest/types.js';
 import { AuthController } from './auth.controller.js';
 import { LoginService } from './login.service.js';
@@ -13,6 +14,8 @@ import { USER_ROLE } from './user-role.js';
 
 describe('AuthController (HTTP)', () => {
   let app: INestApplication<App>;
+  const createHttpFlow = useHttpFlow();
+  let http: ReturnType<typeof createHttpFlow>;
 
   beforeEach(async () => {
     const builder = Test.createTestingModule({
@@ -34,13 +37,15 @@ describe('AuthController (HTTP)', () => {
       .overrideGuard(QuotaGuard).useValue({ canActivate: () => true });
     const module = await builder.compile();
     app = module.createNestApplication();
+    configureApp(app);
     await app.init();
+    http = createHttpFlow(app.getHttpServer());
   });
 
   afterEach(async () => app?.close());
 
   it('returns a bearer access token from POST /auth/login', async () => {
-    await request(app.getHttpServer()).post('/auth/login')
+    await http('post', '/auth/login')
       .send({ username: 'operator', password: 'a-long-test-password' })
       .expect(200)
       .expect(({ body }) => {
@@ -51,34 +56,34 @@ describe('AuthController (HTTP)', () => {
   });
 
   it('rejects missing credentials', async () => {
-    await request(app.getHttpServer()).post('/auth/login').send({}).expect(401);
-    await request(app.getHttpServer()).post('/auth/login').send({ username: '', password: 'secret' }).expect(401);
-    await request(app.getHttpServer()).post('/auth/login').send({ username: 'root', password: 4 }).expect(401);
+    await http('post', '/auth/login').send({}).expect(401);
+    await http('post', '/auth/login').send({ username: '', password: 'secret' }).expect(401);
+    await http('post', '/auth/login').send({ username: 'root', password: 4 }).expect(401);
   });
 
   it('validates bootstrap and user provisioning payloads', async () => {
-    await request(app.getHttpServer()).post('/auth/bootstrap').send({ username: 'root', password: 'long-enough-password' }).expect(401);
-    await request(app.getHttpServer()).post('/auth/bootstrap').set('x-bootstrap-token', 'setup').send({ username: 'root' }).expect(401);
-    await request(app.getHttpServer()).post('/auth/users').send({ username: 'root', password: 'secret', tenants: null }).expect(400);
-    await request(app.getHttpServer()).post('/auth/users').send({ username: 'root', password: 'secret', role: 'super-admin', tenants: [] }).expect(400);
-    await request(app.getHttpServer()).post('/auth/users').send({ username: 'root', password: 'secret', tenants: [null] }).expect(400);
-    await request(app.getHttpServer()).post('/auth/users').send({ username: 'root', password: 'secret', tenants: [{ tenantId: 1, role: 'operator' }] }).expect(400);
-    await request(app.getHttpServer()).patch('/auth/tenants/t/users/u').send({}).expect(400);
-    await request(app.getHttpServer()).post('/auth/bootstrap').set('x-bootstrap-token', 'setup')
+    await http('post', '/auth/bootstrap').send({ username: 'root', password: 'long-enough-password' }).expect(401);
+    await http('post', '/auth/bootstrap').set('x-bootstrap-token', 'setup').send({ username: 'root' }).expect(401);
+    await http('post', '/auth/users').send({ username: 'root', password: 'secret', tenants: null }).expect(400);
+    await http('post', '/auth/users').send({ username: 'root', password: 'secret', role: 'super-admin', tenants: [] }).expect(400);
+    await http('post', '/auth/users').send({ username: 'root', password: 'secret', tenants: [null] }).expect(400);
+    await http('post', '/auth/users').send({ username: 'root', password: 'secret', tenants: [{ tenantId: 1, role: 'operator' }] }).expect(400);
+    await http('patch', '/auth/tenants/t/users/u').send({}).expect(400);
+    await http('post', '/auth/bootstrap').set('x-bootstrap-token', 'setup')
       .send({ username: 'root', password: 'long-enough-password' }).expect(201);
   });
 
   it('exposes user provisioning for an authenticated administrator', async () => {
-    await request(app.getHttpServer()).post('/auth/users')
+    await http('post', '/auth/users')
       .send({ username: 'staff', password: 'a-long-test-password', tenants: [{ tenantId: 'tenant-1', role: USER_ROLE.OPERATOR }] })
       .expect(201)
       .expect(({ body }) => expect(body).toMatchObject({ tenantRoles: [{ tenantId: 'tenant-1', role: USER_ROLE.OPERATOR }] }));
   });
 
   it('lists tenant users and updates a user role within the tenant', async () => {
-    await request(app.getHttpServer()).get('/auth/tenants/tenant-1/users')
+    await http('get', '/auth/tenants/tenant-1/users')
       .expect(200).expect(({ body }) => expect(body[0].role).toBe(USER_ROLE.OPERATOR));
-    await request(app.getHttpServer()).patch('/auth/tenants/tenant-1/users/user-2')
+    await http('patch', '/auth/tenants/tenant-1/users/user-2')
       .send({ role: USER_ROLE.APPROVER })
       .expect(200).expect(({ body }) => expect(body.role).toBe(USER_ROLE.APPROVER));
   });

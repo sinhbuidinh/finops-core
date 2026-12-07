@@ -1,9 +1,10 @@
+import { configureApp } from '../src/common/configure-app.js';
+import { useHttpFlow } from './helpers/http-flow.js';
 import { createTenantToken } from './helpers/tenant-token.js';
 import { TenantQuotaModule } from '../src/modules/tenant-quota/tenant-quota.module.js';
 import { PostgresQuotaAdapter } from '../src/modules/tenant-quota/infrastructure/postgres-quota.adapter.js';
 import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication } from '@nestjs/common';
-import request from 'supertest';
 import { App } from 'supertest/types.js';
 import { FulfillmentSagaService } from '../src/modules/fulfillment-saga/fulfillment-saga.service.js';
 import { OrdersController } from '../src/modules/fulfillment-saga/orders.controller.js';
@@ -21,6 +22,7 @@ const tenantToken = createTenantToken(testJwtSecret, 'tenant-1', 'e2e-user');
 const multiTenantToken = createTenantToken(testJwtSecret, ['tenant-1', 'tenant-2'], 'multi-user');
 
 describe('AppController (e2e)', () => {
+  const createHttpFlow = useHttpFlow();
   let app: INestApplication<App>;
 
   beforeEach(async () => {
@@ -30,14 +32,32 @@ describe('AppController (e2e)', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication();
+    configureApp(app);
     await app.init();
   });
 
   it('/ (GET)', () => {
-    return request(app.getHttpServer())
-      .get('/')
+    return createHttpFlow(app.getHttpServer(), null)('get', '/')
       .expect(200)
       .expect('Hello World!');
+  });
+
+  it('replaces an invalid correlation ID and logs the generated ID', () => {
+    return createHttpFlow(app.getHttpServer(), null)('get', '/')
+      .set('x-correlation-id', 'invalid correlation id')
+      .expect(200);
+  });
+
+  it('keeps correlation IDs separate across concurrent requests', async () => {
+    const server = app.getHttpServer();
+    const responses = await Promise.all([
+      createHttpFlow(server, 'client-request')('get', '/').expect(200),
+      createHttpFlow(server, null)('get', '/').expect(200),
+      createHttpFlow(server, null)('get', '/').expect(200),
+    ]);
+
+    const ids = responses.map(({ headers }) => headers['x-correlation-id']);
+    expect(new Set(ids).size).toBe(responses.length);
   });
 
   afterEach(async () => {
@@ -48,6 +68,8 @@ describe('AppController (e2e)', () => {
 describe('Orders HTTP (e2e)', () => {
   type TestOrder = { id: string; tenantId: string; state: OrderState; sagaId: string };
   let app: INestApplication<App>;
+  const createHttpFlow = useHttpFlow();
+  let http: ReturnType<typeof createHttpFlow>;
   const orders = new Map<string, TestOrder>();
   let reservedQuantity = 0;
   const service = {
@@ -101,27 +123,54 @@ describe('Orders HTTP (e2e)', () => {
       } : undefined) })
       .compile();
     app = moduleFixture.createNestApplication();
+    configureApp(app);
     await app.init();
+    http = createHttpFlow(app.getHttpServer());
   });
 
   afterEach(async () => { await app?.close(); });
 
+  it('echoes and logs the supplied correlation ID when an order request fails', async () => {
+    const correlationId = 'order-lookup-failure';
+    const path = '/orders/missing-order';
+    const errorOutput = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    try {
+      await createHttpFlow(app.getHttpServer(), correlationId)('get', path)
+        .set('Authorization', `Bearer ${tenantToken}`)
+        .expect(500);
+
+      expect(errorOutput).toHaveBeenCalledOnce();
+      const entry = JSON.parse(errorOutput.mock.calls[0][0] as string);
+      expect(entry).toMatchObject({
+        level: 'error',
+        message: 'Order not found',
+        correlationId,
+        details: [{ method: 'GET', path }],
+      });
+    } finally {
+      errorOutput.mockRestore();
+    }
+  });
+
   it('creates an order and reports successful fulfillment', async () => {
-    const created = await request(app.getHttpServer()).post('/orders').set('Authorization', `Bearer ${tenantToken}`).set('X-Tenant-Id', 'tenant-1').set('Idempotency-Key', 'happy-1')
+    const created = await http('post', '/orders').set('Authorization', `Bearer ${tenantToken}`).set('X-Tenant-Id', 'tenant-1').set('Idempotency-Key', 'happy-1')
       .send({ inventoryItemId: 'sku-1', quantity: 1, payment: { id: 'payment-1', lines: [] } })
       .expect(202);
     expect(created.body.state).toBe(OrderState.APPROVED);
-    await request(app.getHttpServer()).get(`/orders/${created.body.id}`).set('Authorization', `Bearer ${tenantToken}`).expect(200).expect(({ body }) => {
+    await http('get', `/orders/${created.body.id}`).set('Authorization', `Bearer ${tenantToken}`).expect(200).expect(({ body }) => {
       expect(body.state).toBe(OrderState.CONFIRMED);
     });
   });
 
   it('requires authentication and rejects tenant selection outside stored memberships', async () => {
-    await request(app.getHttpServer()).post('/orders').set('Idempotency-Key', 'unauthenticated')
+    await http('post', '/orders').set('Idempotency-Key', 'unauthenticated')
       .send({ inventoryItemId: 'sku-1', quantity: 1, payment: { id: 'payment-unauthenticated', lines: [] } })
-      .expect(401);
+      .expect(401)
+      .expect(({ body, headers }) => {
+        expect(body.correlationId).toBe(headers['x-correlation-id']);
+      });
 
-    await request(app.getHttpServer()).post('/orders').set('Authorization', `Bearer ${tenantToken}`)
+    await http('post', '/orders').set('Authorization', `Bearer ${tenantToken}`)
       .set('X-Tenant-Id', 'tenant-2').set('Idempotency-Key', 'wrong-tenant')
       .send({ inventoryItemId: 'sku-1', quantity: 1, payment: { id: 'payment-wrong-tenant', lines: [] } })
       .expect(403);
@@ -129,7 +178,7 @@ describe('Orders HTTP (e2e)', () => {
 
   it('uses one token to act in each tenant assigned to the user', async () => {
     for (const tenantId of ['tenant-1', 'tenant-2']) {
-      const response = await request(app.getHttpServer()).post('/orders')
+      const response = await http('post', '/orders')
         .set('Authorization', `Bearer ${multiTenantToken}`).set('X-Tenant-Id', tenantId)
         .set('Idempotency-Key', `multi-${tenantId}`)
         .send({ inventoryItemId: 'sku-1', quantity: 1, payment: { id: `payment-${tenantId}`, lines: [] } })
@@ -137,7 +186,7 @@ describe('Orders HTTP (e2e)', () => {
       expect(response.body.tenantId).toBe(tenantId);
     }
 
-    await request(app.getHttpServer()).post('/orders')
+    await http('post', '/orders')
       .set('Authorization', `Bearer ${multiTenantToken}`).set('X-Tenant-Id', 'tenant-3')
       .set('Idempotency-Key', 'multi-tenant-3')
       .send({ inventoryItemId: 'sku-1', quantity: 1, payment: { id: 'payment-tenant-3', lines: [] } })
@@ -145,10 +194,10 @@ describe('Orders HTTP (e2e)', () => {
   });
 
   it('exposes the failed state after payment failure rollback', async () => {
-    const created = await request(app.getHttpServer()).post('/orders').set('Authorization', `Bearer ${tenantToken}`).set('Idempotency-Key', 'fail-1')
+    const created = await http('post', '/orders').set('Authorization', `Bearer ${tenantToken}`).set('Idempotency-Key', 'fail-1')
       .send({ inventoryItemId: 'sku-1', quantity: 1, payment: { id: 'payment-fail', lines: [] } })
       .expect(202);
-    await request(app.getHttpServer()).get(`/orders/${created.body.id}`).set('Authorization', `Bearer ${tenantToken}`).expect(200).expect(({ body }) => {
+    await http('get', `/orders/${created.body.id}`).set('Authorization', `Bearer ${tenantToken}`).expect(200).expect(({ body }) => {
       expect(body.state).toBe(OrderState.FAILED);
     });
     expect(reservedQuantity).toBe(0);
