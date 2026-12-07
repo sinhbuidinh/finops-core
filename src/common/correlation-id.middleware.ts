@@ -1,11 +1,9 @@
-import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import type { NextFunction, Request, Response } from 'express';
-import { requestContext } from './request-context.js';
+import { requestContext, resolveCorrelationId } from './request-context.js';
 import { StructuredLogger } from './structured-logger.js';
 
 const CORRELATION_ID_HEADER = 'x-correlation-id';
-const SAFE_CORRELATION_ID = /^[\w.-]{1,128}$/;
 const logger = new StructuredLogger();
 
 export function correlationIdMiddleware(
@@ -13,11 +11,9 @@ export function correlationIdMiddleware(
   response: Response,
   next: NextFunction,
 ): void {
-  const suppliedId = request.get(CORRELATION_ID_HEADER);
-  const correlationId =
-    suppliedId && SAFE_CORRELATION_ID.test(suppliedId)
-      ? suppliedId
-      : randomUUID();
+  const correlationId = resolveCorrelationId(
+    request.get(CORRELATION_ID_HEADER),
+  );
 
   response.setHeader(CORRELATION_ID_HEADER, correlationId);
   const context = { correlationId };
@@ -26,6 +22,8 @@ export function correlationIdMiddleware(
   response.once('finish', () => {
     requestContext.run(context, () => {
       logger.log('HTTP request completed', {
+        action: 'http-request',
+        outcome: response.statusCode >= 400 ? 'failed' : 'success',
         method,
         path,
         statusCode: response.statusCode,

@@ -3,8 +3,12 @@ import {
   type OnModuleDestroy,
   type OnModuleInit,
 } from '@nestjs/common';
-import type { LoggerService } from '@nestjs/common';
-import { StructuredLogger } from '../../../common/structured-logger.js';
+import { performance } from 'node:perf_hooks';
+import { requestContext } from '../../../common/request-context.js';
+import {
+  StructuredLogger,
+  errorType,
+} from '../../../common/structured-logger.js';
 import { OutboxEventBus } from './outbox-event-bus.js';
 import {
   OutboxRepository,
@@ -22,7 +26,7 @@ const RETRY_POLICY: OutboxRetryPolicy = {
 
 @Injectable()
 export class OutboxRelayWorker implements OnModuleInit, OnModuleDestroy {
-  private readonly logger: LoggerService = new StructuredLogger();
+  private readonly logger = new StructuredLogger();
   private interval?: NodeJS.Timeout;
   private running = false;
 
@@ -51,34 +55,76 @@ export class OutboxRelayWorker implements OnModuleInit, OnModuleDestroy {
         Number(process.env.OUTBOX_LEASE_MS ?? 30_000),
         RETRY_POLICY,
       );
-      await Promise.all(batch.map((event) => this.deliver(event)));
+      await Promise.all(
+        batch.map((event) =>
+          requestContext.run({ correlationId: event.correlationId }, () =>
+            this.deliver(event),
+          ),
+        ),
+      );
     } catch (error) {
-      this.logger.error('Outbox relay poll failed', error);
+      this.logger.error('Outbox relay poll failed', {
+        action: 'poll-outbox',
+        outcome: 'failed',
+        errorType: errorType(error),
+      });
     } finally {
       this.running = false;
     }
   }
 
   private async deliver(event: OutboxMessage): Promise<void> {
+    const fields = {
+      eventId: event.eventId,
+      aggregateId: event.aggregateId,
+      attempt: event.attempts,
+    };
+    const startedAt = performance.now();
+    this.logger.log('Outbox event claimed', {
+      ...fields,
+      action: 'claim-outbox',
+      outcome: 'success',
+    });
     try {
       await this.eventBus.publish(event);
-      await this.repository.markPublished(event.eventId, event.claimToken);
+      const published = await this.repository.markPublished(
+        event.eventId,
+        event.claimToken,
+      );
+      this.logger.log('Outbox delivery finished', {
+        ...fields,
+        action: 'publish-outbox',
+        outcome: published ? 'published' : 'lease-lost',
+        durationMs: performance.now() - startedAt,
+      });
     } catch (error) {
+      this.logger.warn('Outbox event delivery failed', {
+        ...fields,
+        action: 'publish-outbox',
+        outcome: 'failed',
+        errorType: errorType(error),
+        durationMs: performance.now() - startedAt,
+      });
       try {
-        await this.repository.markFailed(
+        const state = await this.repository.markFailed(
           event,
           event.claimToken,
           error,
           RETRY_POLICY,
         );
+        this.logger.log('Outbox delivery result recorded', {
+          ...fields,
+          action: 'record-outbox-failure',
+          outcome: state ?? 'lease-lost',
+        });
       } catch (updateError) {
-        this.logger.error(
-          'Could not record outbox delivery failure',
-          updateError,
-          event.eventId,
-        );
+        this.logger.error('Could not record outbox delivery failure', {
+          ...fields,
+          action: 'record-outbox-failure',
+          outcome: 'failed',
+          errorType: errorType(updateError),
+        });
       }
-      this.logger.warn('Outbox event delivery failed', error, event.eventId);
     }
   }
 }

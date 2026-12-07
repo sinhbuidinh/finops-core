@@ -143,9 +143,9 @@ describe('Orders HTTP (e2e)', () => {
       const entry = JSON.parse(errorOutput.mock.calls[0][0] as string);
       expect(entry).toMatchObject({
         level: 'error',
-        message: 'Order not found',
+        message: 'HTTP request failed',
         correlationId,
-        details: [{ method: 'GET', path }],
+        details: [{ action: 'http-request', outcome: 'failed', statusCode: 500, errorType: 'Error', method: 'GET', path }],
       });
     } finally {
       errorOutput.mockRestore();

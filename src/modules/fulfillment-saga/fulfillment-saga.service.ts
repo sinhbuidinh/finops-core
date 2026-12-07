@@ -1,3 +1,4 @@
+import { requestContext, resolveCorrelationId } from '../../common/request-context.js';
 import { inPostgresTransaction } from '../../shared/infrastructure/database/postgres-transaction.js';
 import { BadRequestException, ConflictException, Inject, Injectable, NotFoundException, UnprocessableEntityException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
@@ -140,8 +141,8 @@ export class FulfillmentSagaService {
   }
 
   private async enqueue(client: PoolClient, input: FulfillmentContext): Promise<void> {
-    await client.query('INSERT INTO fulfillment_saga_jobs (saga_id, order_id, payload) VALUES ($1, $2, $3)',
-      [input.sagaId, input.orderId, input]);
+    await client.query('INSERT INTO fulfillment_saga_jobs (saga_id, order_id, payload, correlation_id) VALUES ($1, $2, $3, $4)',
+      [input.sagaId, input.orderId, input, resolveCorrelationId(requestContext.getStore()?.correlationId)]);
   }
 
   async cancelOrder(tenantId: string, id: string, key: string) {

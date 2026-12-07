@@ -9,7 +9,7 @@ describe('OutboxEventBus', () => {
     payload: { total: 1200 },
     occurredAt: new Date('2026-01-01T00:00:00.000Z'),
     attempts: 1,
-    claimToken: 'claim-1',
+    claimToken: 'claim-1', correlationId: 'request-1',
   };
 
   it('awaits all handlers subscribed to an event before delivery completes', async () => {

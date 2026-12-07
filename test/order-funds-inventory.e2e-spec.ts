@@ -6,6 +6,9 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { App } from 'supertest/types.js';
 import { Pool } from 'pg';
+import { requestContext } from '../src/common/request-context.js';
+import { OutboxEventBus } from '../src/shared/infrastructure/outbox/outbox-event-bus.js';
+import { OutboxRelayWorker } from '../src/shared/infrastructure/outbox/outbox-relay.worker.js';
 import { configureApp } from '../src/common/configure-app.js';
 import { useHttpFlow } from './helpers/http-flow.js';
 import { SagaJobState } from '../src/modules/fulfillment-saga/application/saga-job-state.js';
@@ -91,10 +94,12 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     const sagaWorker = app.get(FulfillmentSagaWorker);
     // Drive the real worker explicitly so asynchronous polling cannot skip a checkpoint.
     const startPolling = vi.spyOn(sagaWorker, 'onModuleInit').mockImplementation(() => undefined);
+    const startRelay = vi.spyOn(app.get(OutboxRelayWorker), 'onModuleInit').mockImplementation(() => undefined);
     try {
       await app.init();
     } finally {
       startPolling.mockRestore();
+      startRelay.mockRestore();
     }
     worker = sagaWorker;
     idempotency = app.get(IdempotencyStore);
@@ -140,7 +145,7 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     expect(created.body).toMatchObject({ state: OrderState.PENDING_APPROVAL, sagaId: null });
     await expectPaymentHold(orderId, WalletPaymentHoldState.AUTHORIZED, '500');
     await expectInventory(itemId, { availableQty: 3, reservedQty: 0 });
-    const jobs = () => migrationPool.query('SELECT saga_id FROM fulfillment_saga_jobs WHERE order_id = $1', [orderId]);
+    const jobs = () => migrationPool.query('SELECT saga_id, correlation_id FROM fulfillment_saga_jobs WHERE order_id = $1', [orderId]);
     expect((await jobs()).rowCount).toBe(0);
 
     const url = `/approvals/${orderId}`;
@@ -163,7 +168,8 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
       ] });
       expect(body.audit).toEqual([startEntry]);
     });
-    const approve = (step: number, key = randomUUID() as string) => http('post', `${url}/decisions`)
+    const approve = (step: number, key = randomUUID() as string, correlationId = randomUUID() as string) =>
+      createHttpFlow(app.getHttpServer(), correlationId)('post', `${url}/decisions`)
       .set(headers).set('Idempotency-Key', key).send({ step, decision: ApprovalDecision.APPROVE, reason: 'Policy requirements met' });
     await http('post', `${url}/decisions`).set(headers)
       .set('Idempotency-Key', randomUUID()).send({ decision: ApprovalDecision.APPROVE }).expect(400);
@@ -192,8 +198,12 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
 
     const results = await Promise.all([approve(2, finalKey), approve(2)]);
     expect(results.map((response) => response.status).sort((left, right) => left - right)).toEqual([200, 409]);
-    const sagaId = results.find((response) => response.status === 200)?.body.sagaId;
-    expect((await jobs()).rows).toEqual([{ saga_id: sagaId }]);
+    const winner = results.find((response) => response.status === 200)!;
+    expect((await jobs()).rows).toEqual([{
+      saga_id: winner.body.sagaId,
+      correlation_id: winner.headers['x-correlation-id'],
+    }]);
+    expect(winner.headers['x-correlation-id']).not.toBe(created.headers['x-correlation-id']);
     const { rows: auditRows } = await migrationPool.query<{ occurred_at: Date }>(
       'SELECT occurred_at FROM approval_audit_entries WHERE order_id = $1 ORDER BY id',
       [orderId],
@@ -386,7 +396,12 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     const itemId = `sku-${randomUUID()}`;
     await fundWallet(walletId, '2000');
     await createItem(itemId, 3);
-    const order = await createOrder(itemId, walletId, 2, '500');
+    const correlationId = 'e2e-lost-settlement-response';
+    const order = await createOrder(itemId, walletId, 2, '500', correlationId);
+    const sagaRows = await migrationPool.query('SELECT correlation_id FROM fulfillment_saga_jobs WHERE saga_id = $1', [order.sagaId]);
+    expect(sagaRows.rows).toEqual([{ correlation_id: correlationId }]);
+    const logs = vi.spyOn(console, 'log');
+    const warnings = vi.spyOn(console, 'warn');
     const postPayment = ledgerPosting.postWalletPayment.bind(ledgerPosting);
     const responseLost = vi.spyOn(ledgerPosting, 'postWalletPayment').mockImplementationOnce(async (...args) => {
       await postPayment(...args);
@@ -410,8 +425,44 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
       await expectPaymentHold(order.id, WalletPaymentHoldState.POSTED, '500', order.paymentId);
       await expectWalletBalance(walletId, '1500');
       await expectInventory(itemId, { availableQty: 1, reservedQty: 2 });
+      const entries = await migrationPool.query('SELECT count(*)::int AS count FROM journal_entries WHERE entry_id = $1', [order.paymentId]);
+      expect(entries.rows).toEqual([{ count: 1 }]);
+      const events = await migrationPool.query(
+        'SELECT event_id, correlation_id FROM outbox_events WHERE aggregate_id = $1 AND event_name = $2',
+        [order.id, 'FulfillmentSagaCOMPLETED'],
+      );
+      expect(events.rows).toEqual([{ event_id: expect.any(String), correlation_id: correlationId }]);
+      const eventId = events.rows[0].event_id;
+      const deliver = vi.fn(async (event: { eventId: string }) => {
+        if (event.eventId === eventId) {
+          expect(requestContext.getStore()?.correlationId).toBe(correlationId);
+        }
+      });
+      const unsubscribe = app.get(OutboxEventBus).subscribe('FulfillmentSagaCOMPLETED', deliver);
+      try {
+        await app.get(OutboxRelayWorker).runOnce();
+        expect(deliver).toHaveBeenCalledWith(expect.objectContaining({ eventId, correlationId }));
+      } finally {
+        unsubscribe();
+      }
+      const readLogs = (calls: unknown[][]) => calls
+        .map(([line]) => typeof line === 'string' && line.startsWith('{"timestamp":') ? JSON.parse(line) : undefined)
+        .filter((entry) => entry?.correlationId === correlationId);
+      expect(readLogs(warnings.mock.calls)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ details: [expect.objectContaining({ action: 'settle-ledger-payment', outcome: 'failed', attempt: 1, durationMs: expect.any(Number) })] }),
+        expect.objectContaining({ details: [expect.objectContaining({ action: 'retry-saga', outcome: 'scheduled', attempt: 1 })] }),
+      ]));
+      expect(readLogs(logs.mock.calls)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ details: [expect.objectContaining({ action: 'compensate', step: 'reserve-inventory', outcome: 'success', attempt: 1 })] }),
+        expect.objectContaining({ details: [expect.objectContaining({ action: 'claim-saga', attempt: 2 })] }),
+        expect.objectContaining({ details: [expect.objectContaining({ action: 'reserve-inventory', outcome: 'success', attempt: 2 })] }),
+        expect.objectContaining({ details: [expect.objectContaining({ action: 'settle-ledger-payment', outcome: 'success', attempt: 2, ledgerEntryId: order.paymentId })] }),
+        expect.objectContaining({ details: [expect.objectContaining({ action: 'publish-outbox', outcome: 'published', eventId })] }),
+      ]));
     } finally {
       responseLost.mockRestore();
+      logs.mockRestore();
+      warnings.mockRestore();
       vi.unstubAllEnvs();
     }
   });
@@ -558,9 +609,10 @@ describeWithTestDatabase('order wallet and inventory flow (e2e)', () => {
     await http('post', '/inventory/items').set(authHeaders()).send({ id: itemId, totalQty }).expect(201);
   }
 
-  async function createOrder(itemId: string, walletId: string, quantity: number, amount: string): Promise<{ id: string; sagaId: string; paymentId: string }> {
+  async function createOrder(itemId: string, walletId: string, quantity: number, amount: string, correlationId?: string): Promise<{ id: string; sagaId: string; paymentId: string }> {
     const body = orderBody(itemId, walletId, quantity, amount);
-    const response = await http('post', '/orders').set(authHeaders()).set('Idempotency-Key', `order-${randomUUID()}`)
+    const submit = correlationId ? createHttpFlow(app.getHttpServer(), correlationId) : http;
+    const response = await submit('post', '/orders').set(authHeaders()).set('Idempotency-Key', `order-${randomUUID()}`)
       .send(body).expect(202);
     return { id: response.body.id as string, sagaId: response.body.sagaId as string, paymentId: body.payment.id };
   }

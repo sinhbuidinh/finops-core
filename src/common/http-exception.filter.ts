@@ -7,7 +7,7 @@ import {
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { requestContext } from './request-context.js';
-import { StructuredLogger } from './structured-logger.js';
+import { StructuredLogger, errorType } from './structured-logger.js';
 import {
   DomainConflictError,
   DomainError,
@@ -47,9 +47,13 @@ export class HttpExceptionFilter implements ExceptionFilter {
           : 'Internal server error';
 
     if (status >= HttpStatus.INTERNAL_SERVER_ERROR) {
-      this.logger.error(exception instanceof Error ? exception : String(exception), {
+      this.logger.error('HTTP request failed', {
+        action: 'http-request',
+        outcome: 'failed',
+        statusCode: status,
+        errorType: errorType(exception),
         method: request.method,
-        path: request.url,
+        path: request.path,
       });
     }
 

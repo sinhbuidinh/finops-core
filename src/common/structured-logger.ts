@@ -1,6 +1,10 @@
 import type { LoggerService } from '@nestjs/common';
 import { requestContext } from './request-context.js';
 
+export function errorType(error: unknown): string {
+  return error instanceof Error ? error.constructor.name : typeof error;
+}
+
 export class StructuredLogger implements LoggerService {
   log(message: unknown, ...optionalParams: unknown[]): void {
     this.write('info', message, optionalParams);

@@ -37,6 +37,7 @@ describe('OutboxRepository', () => {
       event.eventName,
       event.payload,
       event.occurredAt,
+      expect.stringMatching(/^[0-9a-f-]{36}$/),
     ]);
     expect(query).not.toHaveBeenCalled();
   });
@@ -55,6 +56,7 @@ describe('OutboxRepository', () => {
             occurred_at: new Date('2026-01-01T00:00:00.000Z'),
             attempts: 1,
             locked_by: 'claim-1',
+            correlation_id: 'request-1',
           },
         ],
       });
@@ -73,7 +75,7 @@ describe('OutboxRepository', () => {
         payload: { total: 1200 },
         occurredAt: new Date('2026-01-01T00:00:00.000Z'),
         attempts: 1,
-        claimToken: 'claim-1',
+        claimToken: 'claim-1', correlationId: 'request-1',
       },
     ]);
     expect(query.mock.calls[1][0]).toContain('FOR UPDATE SKIP LOCKED');
@@ -90,6 +92,7 @@ describe('OutboxRepository', () => {
       occurredAt: new Date(),
       attempts: 3,
       claimToken: 'claim-1',
+      correlationId: 'request-1',
     };
 
     await repository.markFailed(
@@ -126,7 +129,7 @@ describe('OutboxRepository', () => {
     query.mockResolvedValueOnce({ rowCount: 1, rows: [] });
     const event = {
       eventId: 'event-1', aggregateId: 'order-1', eventName: 'order.placed',
-      payload: {}, occurredAt: new Date(), attempts: 5, claimToken: 'claim-1',
+      payload: {}, occurredAt: new Date(), attempts: 5, claimToken: 'claim-1', correlationId: 'request-1',
     };
     await repository.markFailed(event, event.claimToken, { failure: true }, {
       maxAttempts: 8, baseDelayMs: 1000, maxDelayMs: 3000,

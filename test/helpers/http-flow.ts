@@ -42,6 +42,8 @@ export function useHttpFlow() {
           correlationId: receivedId,
           details: [
             {
+              action: 'http-request',
+              outcome: status >= 400 ? 'failed' : 'success',
               method: method.toUpperCase(),
               path: path.split('?')[0],
               statusCode: status,

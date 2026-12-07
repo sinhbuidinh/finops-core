@@ -17,6 +17,7 @@ export interface FulfillmentContext {
     readonly walletId: string;
     readonly amount: { readonly minorUnits: string; readonly currency: string };
   };
+  readonly attempt?: number;
   onPaymentStarting?: () => Promise<void>;
   reservationId?: string;
   ledgerEntryId?: string;

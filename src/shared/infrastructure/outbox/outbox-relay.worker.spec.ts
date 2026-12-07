@@ -10,7 +10,7 @@ describe('OutboxRelayWorker', () => {
     payload: { total: 1200 },
     occurredAt: new Date('2026-01-01T00:00:00.000Z'),
     attempts: 1,
-    claimToken: 'claim-1',
+    claimToken: 'claim-1', correlationId: 'request-1',
   };
   let repository: {
     claimBatch: ReturnType<typeof vi.fn>;
@@ -22,8 +22,8 @@ describe('OutboxRelayWorker', () => {
   beforeEach(() => {
     repository = {
       claimBatch: vi.fn().mockResolvedValue([event]),
-      markPublished: vi.fn().mockResolvedValue(undefined),
-      markFailed: vi.fn().mockResolvedValue(undefined),
+      markPublished: vi.fn().mockResolvedValue(true),
+      markFailed: vi.fn().mockResolvedValue('PENDING'),
     };
     eventBus = { publish: vi.fn().mockResolvedValue(undefined) };
   });
